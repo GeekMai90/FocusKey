@@ -118,7 +118,10 @@ struct AboutSettingsView: View {
             } header: {
                 Text("项目与开源")
             } footer: {
-                Text("适用于 macOS 14 及以上（Apple Silicon / Intel） · 纯本地运行，按需授权 · Copyright © 2026 GeekMai90")
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("• 运行环境：macOS 14 及以上（Apple Silicon / Intel），纯本地运行、按需授权。")
+                    Text("• 版权信息：Copyright © 2026 GeekMai90 · MIT License")
+                }
             }
         }
         .formStyle(.grouped)

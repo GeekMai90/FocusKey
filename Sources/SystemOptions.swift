@@ -646,7 +646,10 @@ struct KeyboardSettingsPage: View {
             } header: {
                 Text("按键映射与导航")
             } footer: {
-                Text("按键映射仅在启用对应开关且实体按键触发时工作，不会读取或记录输入内容；停用后自动撤销临时 Caps Lock 映射。")
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("• 生效范围：仅在启用开关且按下实体按键时生效，不记录输入内容。")
+                    Text("• 映射恢复：关闭开关或退出应用后自动撤销临时 Caps Lock 映射。")
+                }
             }
 
             if !store.keyboardError.isEmpty {

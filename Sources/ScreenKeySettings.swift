@@ -573,7 +573,10 @@ struct ScreenKeySettingsFormView: View {
             } header: {
                 Text("开关与权限")
             } footer: {
-                Text("按键事件与字符仅在进程内存中用于浮层绘制，停留与淡出结束后立即清除；安全输入或停用期间自动停止监听。")
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("• 内存绘制：按键仅用于浮层展示，停留与淡出结束后立即清除。")
+                    Text("• 自动暂停：安全输入、权限撤销或关闭开关时立即停止监听。")
+                }
             }
 
             Section {
@@ -689,7 +692,12 @@ struct ScreenKeySettingsFormView: View {
             } header: {
                 Text("全局切换快捷键")
             } footer: {
-                Text(store.shortcutMessage.isEmpty ? "通过下拉组合选择全局切换热键，仅保存键码与修饰键，不额外监听本地键盘输入。" : store.shortcutMessage)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("• 组合选择：仅保存所选修饰键与键码，不额外监听本地键盘。")
+                    if !store.shortcutMessage.isEmpty {
+                        Text("• 已保存：全局切换快捷键已更新。")
+                    }
+                }
             }
         }
         .formStyle(.grouped)

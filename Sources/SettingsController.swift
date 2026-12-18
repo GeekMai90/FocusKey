@@ -390,7 +390,10 @@ struct LauncherSettingsPage: View {
                     }
                 }
             } footer: {
-                Text("点击快捷键胶囊录制全局组合键，按 Esc 取消录制。ChatGPT、豆包与微信可单独开启呼出后自动聚焦输入框。")
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("• 快捷键：点击快捷键胶囊即可录制全局组合键，按 Esc 取消。")
+                    Text("• 聚焦输入框：ChatGPT、豆包与微信支持呼出后自动聚焦。")
+                }
             }
         }
         .formStyle(.grouped)
