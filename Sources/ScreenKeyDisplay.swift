@@ -80,7 +80,8 @@ enum ScreenKeyPreferences {
     static let statusChanged = Notification.Name("com.geekmai.focuskey.screen-key.status")
 
     private static let defaults = UserDefaults.standard
-    static var enabled: Bool { defaults.bool(forKey: "screenKey.enabled") }
+    static var hasToggleShortcut: Bool { toggleShortcut() != nil }
+    static var enabled: Bool { hasToggleShortcut && defaults.bool(forKey: "screenKey.enabled") }
     static var mode: ScreenKeyDisplayMode {
         ScreenKeyDisplayMode(rawValue: defaults.string(forKey: "screenKey.mode") ?? "commandOnly") ?? .commandOnly
     }
@@ -102,6 +103,11 @@ enum ScreenKeyPreferences {
     }
 
     static func setEnabled(_ value: Bool, requestPermission: Bool = true) {
+        guard !value || hasToggleShortcut else {
+            defaults.set(false, forKey: "screenKey.enabled")
+            notifyChanged()
+            return
+        }
         defaults.set(value, forKey: "screenKey.enabled")
         if value, requestPermission, ScreenKeyPermission.current != .granted {
             ScreenKeyPermission.request()
@@ -126,14 +132,23 @@ enum ScreenKeyPreferences {
         return NSColor(calibratedRed: components[0], green: components[1], blue: components[2], alpha: components[3])
     }
 
-    static func toggleShortcut() -> (key: UInt32, modifiers: UInt32) {
-        let saved = defaults.dictionary(forKey: "screenKey.toggleShortcut")
-        return (saved?["key"] as? UInt32 ?? UInt32(kVK_ANSI_K),
-                saved?["mods"] as? UInt32 ?? UInt32(controlKey | optionKey | cmdKey))
+    static func toggleShortcut() -> (key: UInt32, modifiers: UInt32)? {
+        guard let saved = defaults.dictionary(forKey: "screenKey.toggleShortcut") else {
+            return (UInt32(kVK_ANSI_K), UInt32(controlKey | optionKey | cmdKey))
+        }
+        if saved["cleared"] as? Bool == true { return nil }
+        guard let key = saved["key"] as? UInt32, let mods = saved["mods"] as? UInt32 else { return nil }
+        return (key, mods)
     }
 
     static func saveToggleShortcut(key: UInt32, modifiers: UInt32) {
         defaults.set(["key": key, "mods": modifiers], forKey: "screenKey.toggleShortcut")
+        notifyChanged()
+    }
+
+    static func clearToggleShortcut() {
+        defaults.set(["cleared": true], forKey: "screenKey.toggleShortcut")
+        defaults.set(false, forKey: "screenKey.enabled")
         notifyChanged()
     }
 
@@ -200,6 +215,10 @@ final class ScreenKeyDisplay: NSObject {
     }
 
     func toggle() {
+        guard ScreenKeyPreferences.hasToggleShortcut else {
+            ScreenKeyPreferences.setEnabled(false, requestPermission: false)
+            return
+        }
         ScreenKeyPreferences.setEnabled(!ScreenKeyPreferences.enabled)
     }
 
@@ -480,8 +499,8 @@ private final class ScreenKeyToggleShortcut {
 
     func refresh() {
         detach()
+        guard let shortcut = ScreenKeyPreferences.toggleShortcut() else { return }
         guard Self.installHandler() == noErr else { return }
-        let shortcut = ScreenKeyPreferences.toggleShortcut()
         var registered: EventHotKeyRef?
         let result = RegisterEventHotKey(shortcut.key, shortcut.modifiers,
             EventHotKeyID(signature: 0x464B5344, id: 1), GetApplicationEventTarget(), 0, &registered)

@@ -73,12 +73,13 @@ final class ScreenKeySettingsView: NSView {
         lingerValue.stringValue = String(format: "%.1f 秒", ScreenKeyPreferences.linger)
         fadeSlider.doubleValue = ScreenKeyPreferences.fade
         fadeValue.stringValue = String(format: "%.1f 秒", ScreenKeyPreferences.fade)
-        let shortcut = ScreenKeyPreferences.toggleShortcut()
-        if let item = shortcutModifiers.itemArray.first(where: { $0.representedObject as? UInt32 == shortcut.modifiers }) {
-            shortcutModifiers.select(item)
-        }
-        if let item = shortcutKey.itemArray.first(where: { $0.representedObject as? UInt32 == shortcut.key }) {
-            shortcutKey.select(item)
+        if let shortcut = ScreenKeyPreferences.toggleShortcut() {
+            if let item = shortcutModifiers.itemArray.first(where: { $0.representedObject as? UInt32 == shortcut.modifiers }) {
+                shortcutModifiers.select(item)
+            }
+            if let item = shortcutKey.itemArray.first(where: { $0.representedObject as? UInt32 == shortcut.key }) {
+                shortcutKey.select(item)
+            }
         }
         refreshPermission()
     }
@@ -391,8 +392,8 @@ final class ScreenKeySettingsStore: ObservableObject {
     @Published var bezelColor: Color = Color(nsColor: NSColor(calibratedWhite: 0.08, alpha: 0.88))
     @Published var linger: Double = 1.2
     @Published var fade: Double = 0.35
-    @Published var toggleModifiers: UInt32 = UInt32(controlKey | optionKey | cmdKey)
-    @Published var toggleKey: UInt32 = UInt32(kVK_ANSI_K)
+    @Published var toggleModifiers: UInt32? = UInt32(controlKey | optionKey | cmdKey)
+    @Published var toggleKey: UInt32? = UInt32(kVK_ANSI_K)
     @Published var recordingShortcut = false
     @Published var shortcutError = ""
     @Published var permission: ScreenKeyPermission = .unknown
@@ -402,7 +403,12 @@ final class ScreenKeySettingsStore: ObservableObject {
     private var permissionTimer: Timer?
     private var shortcutMonitor: Any?
 
+    var hasToggleShortcut: Bool {
+        toggleKey != nil && toggleModifiers != nil
+    }
+
     var toggleShortcutLabel: String {
+        guard let toggleKey, let toggleModifiers else { return "" }
         var text = ""
         if toggleModifiers & UInt32(controlKey) != 0 { text += "⌃" }
         if toggleModifiers & UInt32(optionKey) != 0 { text += "⌥" }
@@ -437,6 +443,10 @@ final class ScreenKeySettingsStore: ObservableObject {
             guard let self else { return event }
             if event.keyCode == 53 {
                 self.stopRecordingToggleShortcut()
+                return nil
+            }
+            if event.keyCode == 51 || event.keyCode == 117 {
+                self.clearToggleShortcut()
                 return nil
             }
             let flags = event.modifierFlags
@@ -497,8 +507,8 @@ final class ScreenKeySettingsStore: ObservableObject {
             self.linger = ScreenKeyPreferences.linger
             self.fade = ScreenKeyPreferences.fade
             let shortcut = ScreenKeyPreferences.toggleShortcut()
-            self.toggleModifiers = shortcut.modifiers
-            self.toggleKey = shortcut.key
+            self.toggleModifiers = shortcut?.modifiers
+            self.toggleKey = shortcut?.key
             self.refreshPermission()
         }
         if Thread.isMainThread {
@@ -571,6 +581,16 @@ final class ScreenKeySettingsStore: ObservableObject {
         ScreenKeyPreferences.saveToggleShortcut(key: key, modifiers: modifiers)
         shortcutMessage = "全局切换快捷键已更新。"
     }
+
+    func clearToggleShortcut() {
+        stopRecordingToggleShortcut()
+        toggleKey = nil
+        toggleModifiers = nil
+        enabled = false
+        shortcutError = ""
+        ScreenKeyPreferences.clearToggleShortcut()
+        shortcutMessage = "已清空快捷键，屏幕键显示已关闭。"
+    }
 }
 
 struct ScreenKeySettingsFormView: View {
@@ -580,7 +600,7 @@ struct ScreenKeySettingsFormView: View {
     var body: some View {
         Form {
             Section {
-                HStack(spacing: 12) {
+                HStack(spacing: 10) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("全局切换快捷键")
                             .font(.body)
@@ -589,22 +609,43 @@ struct ScreenKeySettingsFormView: View {
                             Text(store.shortcutError)
                                 .font(.caption)
                                 .foregroundStyle(.orange)
-                        } else {
+                        } else if store.hasToggleShortcut {
                             Text("按下快捷键或在菜单栏中开启 / 关闭屏幕键显示")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        } else {
+                            Text("未设置快捷键，屏幕键显示已关闭；录制组合键后即可启用")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
                     }
-                    Spacer(minLength: 12)
+                    Spacer(minLength: 10)
                     ShortcutCapsRepresentable(
                         appName: "屏幕键显示",
-                        title: store.recordingShortcut ? "按下组合键…" : store.toggleShortcutLabel,
-                        tooltip: store.toggleShortcutLabel + " · 点击录制新组合，按 Esc 取消",
+                        title: store.recordingShortcut
+                            ? "按下组合键…"
+                            : (store.hasToggleShortcut ? store.toggleShortcutLabel : "录制快捷键"),
+                        tooltip: store.hasToggleShortcut
+                            ? store.toggleShortcutLabel + " · 点击重新录制，按 Esc 取消，按 Delete 清空"
+                            : "点击录制全局切换快捷键，按 Esc 取消",
                         onClick: {
                             store.toggleShortcutRecording()
                         }
                     )
                     .frame(width: 126, height: 32)
+
+                    if store.hasToggleShortcut {
+                        Button {
+                            store.clearToggleShortcut()
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 15))
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("清空全局切换快捷键")
+                        .help("清空快捷键并关闭屏幕键显示")
+                    }
                 }
 
                 if store.permission != .granted {
@@ -628,11 +669,11 @@ struct ScreenKeySettingsFormView: View {
                 Text("屏幕键显示")
             } footer: {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("• 快捷键：点击快捷键胶囊即可录制全局组合键，按 Esc 取消；仅保存键码与修饰键。")
+                    Text("• 快捷键：点击胶囊录制组合键（Esc 取消）；清空快捷键后将关闭并禁用屏幕键显示。")
                     Text("• 内存绘制：按键仅用于浮层展示，停留与淡出结束后立即清除。")
                     Text("• 自动暂停：安全输入、权限撤销或关闭显示时立即停止监听。")
                     if !store.shortcutMessage.isEmpty {
-                        Text("• 已保存：\(store.shortcutMessage)")
+                        Text("• 状态：\(store.shortcutMessage)")
                     }
                 }
             }

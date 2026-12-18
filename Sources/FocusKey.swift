@@ -23,7 +23,7 @@ struct FocusKey {
     }
 }
 
-final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuItemValidation {
     private let settingsOnly = CommandLine.arguments.contains("--settings-window")
     private var keyboard: KeyboardEngine?
     private var apps = [AppEntry]()
@@ -133,8 +133,22 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         refreshScreenKeyMenu()
     }
 
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        if menuItem === screenKeyMenuItem {
+            return ScreenKeyPreferences.hasToggleShortcut
+        }
+        return true
+    }
+
     private func refreshScreenKeyMenu() {
         guard let screenKeyMenuItem else { return }
+        guard ScreenKeyPreferences.hasToggleShortcut else {
+            screenKeyMenuItem.state = .off
+            screenKeyMenuItem.isEnabled = false
+            screenKeyMenuItem.title = "屏幕键显示（未设置快捷键）"
+            return
+        }
+        screenKeyMenuItem.isEnabled = true
         screenKeyMenuItem.state = ScreenKeyPreferences.enabled ? .on : .off
         if ScreenKeyPreferences.enabled, screenKey?.permission != .granted {
             screenKeyMenuItem.title = "屏幕键显示（等待输入监控授权）"
