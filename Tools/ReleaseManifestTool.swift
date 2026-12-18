@@ -336,7 +336,7 @@ struct ReleaseManifestTool {
         )
         let tamperedArch = SignedReleaseManifest(
             version: signed.version, assetName: signed.assetName, sha256: signed.sha256,
-            architectures: ["arm64"], minSystemVersion: signed.minSystemVersion,
+            architectures: signed.architectures == ["arm64"] ? ["x86_64"] : ["arm64"], minSystemVersion: signed.minSystemVersion,
             signature: signed.signature, appCDHash: signed.appCDHash
         )
         let tamperedCD = SignedReleaseManifest(

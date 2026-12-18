@@ -90,10 +90,168 @@ jobs:
           bash Tools/package-release.sh --isolated --expected-version "$VERSION" --output-dir "$DRY_DIR"
           bash Tools/sign-release-manifest.sh dry-run --dmg "$DRY_DIR/FocusKey-${VERSION}-universal.dmg"
 
+      - name: Dry-run ephemeral self-signed universal packaging, clean-Mac verify & Ed25519 manifest check
+        shell: bash
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set +x
+          set -euo pipefail
+          umask 077
+
+          SELF_DIR="$RUNNER_TEMP/focuskey-selfsign-dry-run"
+          KC_PATH="$RUNNER_TEMP/focuskey-verify-selfsign.keychain-db"
+          ORIG_KC_FILE="$RUNNER_TEMP/verify-orig-keychains.txt"
+          rm -rf "$SELF_DIR" "$KC_PATH" "$ORIG_KC_FILE"
+          mkdir -p "$SELF_DIR/work" "$SELF_DIR/dist"
+          chmod 700 "$SELF_DIR" "$SELF_DIR/work"
+
+          ORIG_KCS=()
+          while IFS= read -r line; do
+            kc="$(printf '%s\n' "$line" | sed -E 's/^[[:space:]]*"(.*)"[[:space:]]*$/\1/')"
+            if [[ -n "$kc" ]]; then
+              ORIG_KCS+=("$kc")
+              printf '%s\n' "$kc" >> "$ORIG_KC_FILE"
+            fi
+          done < <(security list-keychains -d user)
+
+          MOUNT_POINT=""
+          cleanup_selfsign() {
+            if [[ -n "$MOUNT_POINT" ]]; then
+              hdiutil detach "$MOUNT_POINT" -quiet >/dev/null 2>&1 || hdiutil detach "$MOUNT_POINT" -force -quiet >/dev/null 2>&1 || true
+            fi
+            if [[ ${#ORIG_KCS[@]} -gt 0 ]]; then
+              security list-keychains -d user -s "${ORIG_KCS[@]}" >/dev/null 2>&1 || true
+            fi
+            if [[ -f "$KC_PATH" ]]; then
+              security delete-keychain "$KC_PATH" >/dev/null 2>&1 || true
+              rm -f "$KC_PATH"
+            fi
+            rm -rf "$SELF_DIR/work"
+          }
+          trap cleanup_selfsign EXIT
+
+          cat > "$SELF_DIR/work/ext.cnf" <<'EOF'
+          [req]
+          distinguished_name = dn
+          x509_extensions = v3_codesign
+          prompt = no
+
+          [dn]
+          CN = FocusKey CI Ephemeral Self-Signed
+
+          [v3_codesign]
+          keyUsage = critical, digitalSignature
+          extendedKeyUsage = critical, codeSigning
+          subjectKeyIdentifier = hash
+          EOF
+
+          openssl req -x509 -newkey rsa:2048 -nodes -sha256 -days 1 \
+            -keyout "$SELF_DIR/work/key.pem" \
+            -out "$SELF_DIR/work/cert.pem" \
+            -config "$SELF_DIR/work/ext.cnf" 2>/dev/null
+
+          EPHEMERAL_SHA1_UPPER="$(openssl x509 -in "$SELF_DIR/work/cert.pem" -noout -fingerprint -sha1 | sed 's/.*=//; s/://g' | tr 'a-f' 'A-F')"
+          EPHEMERAL_SHA1_LOWER="$(printf '%s' "$EPHEMERAL_SHA1_UPPER" | tr 'A-F' 'a-f')"
+          if [[ ! "$EPHEMERAL_SHA1_UPPER" =~ ^[0-9A-F]{40}$ ]]; then
+            echo "::error::Invalid ephemeral certificate SHA-1 fingerprint"
+            exit 1
+          fi
+
+          P12_PASS="$(openssl rand -hex 24)"
+          printf '%s' "$P12_PASS" > "$SELF_DIR/work/p12.pass"
+          openssl pkcs12 -export \
+            -in "$SELF_DIR/work/cert.pem" \
+            -inkey "$SELF_DIR/work/key.pem" \
+            -out "$SELF_DIR/work/cert.p12" \
+            -passout file:"$SELF_DIR/work/p12.pass" \
+            -certpbe PBE-SHA1-3DES -keypbe PBE-SHA1-3DES -macalg sha1
+          base64 < "$SELF_DIR/work/cert.p12" | tr -d '\n' > "$SELF_DIR/work/cert.p12.b64"
+          base64 --decode < "$SELF_DIR/work/cert.p12.b64" > "$SELF_DIR/work/import.p12"
+          chmod 0600 "$SELF_DIR/work/import.p12"
+
+          KC_PASS="$(openssl rand -hex 24)"
+          security create-keychain -p "$KC_PASS" "$KC_PATH"
+          security set-keychain-settings -lut 1800 "$KC_PATH"
+          security unlock-keychain -p "$KC_PASS" "$KC_PATH"
+          if [[ ${#ORIG_KCS[@]} -gt 0 ]]; then
+            security list-keychains -d user -s "$KC_PATH" "${ORIG_KCS[@]}"
+          else
+            security list-keychains -d user -s "$KC_PATH"
+          fi
+          security import "$SELF_DIR/work/import.p12" -P "$P12_PASS" -A -t cert -f pkcs12 -k "$KC_PATH"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KC_PASS" "$KC_PATH" >/dev/null
+          rm -rf "$SELF_DIR/work"
+          unset P12_PASS KC_PASS
+
+          ID_LIST="$(security find-identity -p codesigning "$KC_PATH")"
+          if ! printf '%s\n' "$ID_LIST" | grep -qiF "$EPHEMERAL_SHA1_UPPER"; then
+            echo "::error::Ephemeral self-signed identity not found in temporary keychain"
+            exit 1
+          fi
+
+          SIGN_ID="$EPHEMERAL_SHA1_UPPER" bash Tools/package-release.sh \
+            --isolated \
+            --expected-version "$VERSION" \
+            --output-dir "$SELF_DIR/dist"
+
+          # 删除临时钥匙串并恢复搜索列表，模拟未安装且未信任该证书的干净 Mac 环境。
+          if [[ ${#ORIG_KCS[@]} -gt 0 ]]; then
+            security list-keychains -d user -s "${ORIG_KCS[@]}"
+          fi
+          security delete-keychain "$KC_PATH" >/dev/null 2>&1 || true
+          rm -f "$KC_PATH"
+          if [[ -f "$KC_PATH" ]]; then
+            echo "::error::Failed to delete ephemeral verify keychain"
+            exit 1
+          fi
+
+          DMG_PATH="$SELF_DIR/dist/FocusKey-${VERSION}-universal.dmg"
+          ATTACH_PLIST="$SELF_DIR/attach.plist"
+          hdiutil attach "$DMG_PATH" -nobrowse -readonly -noautoopen -plist > "$ATTACH_PLIST"
+          MOUNT_POINT="$(python3 -c 'import plistlib,sys; p=plistlib.load(open(sys.argv[1],"rb")); print(next(e["mount-point"] for e in p.get("system-entities",[]) if "mount-point" in e))' "$ATTACH_PLIST")"
+          rm -f "$ATTACH_PLIST"
+          MOUNTED_APP="$MOUNT_POINT/FocusKey.app"
+
+          codesign --verify --deep --strict --verbose=2 "$MOUNTED_APP"
+          DR_OUT="$(codesign -d -r- "$MOUNTED_APP" 2>&1)"
+          if printf '%s\n' "$DR_OUT" | grep -qi 'cdhash'; then
+            echo "::error::Self-signed dry-run app unexpectedly fell back to ad-hoc cdhash!"
+            exit 1
+          fi
+          EXPECTED_DR="designated => identifier \"com.geekmai.focuskey\" and certificate leaf = H\"${EPHEMERAL_SHA1_LOWER}\""
+          if ! printf '%s\n' "$DR_OUT" | grep -Fq "$EXPECTED_DR"; then
+            echo "::error::Unexpected Designated Requirement: ${DR_OUT}"
+            exit 1
+          fi
+
+          hdiutil detach "$MOUNT_POINT" -quiet || hdiutil detach "$MOUNT_POINT" -force -quiet
+          MOUNT_POINT=""
+
+          # 在无临时钥匙串的干净环境中运行生产 Updater 严格验签 + 双架构兼容 + 篡改拒绝干跑。
+          bash Tools/sign-release-manifest.sh dry-run --dmg "$DMG_PATH"
+          echo "Ephemeral self-signed clean-Mac verification and Updater dry-run passed (DR=${EXPECTED_DR})."
+
       - name: Clean temporary dry-run artifacts
         if: always()
         shell: bash
-        run: rm -rf "$RUNNER_TEMP/focuskey-dry-run"
+        run: |
+          if [[ -f "$RUNNER_TEMP/verify-orig-keychains.txt" ]]; then
+            RESTORE_KCS=()
+            while IFS= read -r kc; do
+              [[ -n "$kc" ]] && RESTORE_KCS+=("$kc")
+            done < "$RUNNER_TEMP/verify-orig-keychains.txt"
+            if [[ ${#RESTORE_KCS[@]} -gt 0 ]]; then
+              security list-keychains -d user -s "${RESTORE_KCS[@]}" >/dev/null 2>&1 || true
+            fi
+          fi
+          if [[ -f "$RUNNER_TEMP/focuskey-verify-selfsign.keychain-db" ]]; then
+            security delete-keychain "$RUNNER_TEMP/focuskey-verify-selfsign.keychain-db" >/dev/null 2>&1 || true
+            rm -f "$RUNNER_TEMP/focuskey-verify-selfsign.keychain-db"
+          fi
+          rm -rf "$RUNNER_TEMP/focuskey-dry-run" \
+            "$RUNNER_TEMP/focuskey-selfsign-dry-run" \
+            "$RUNNER_TEMP/verify-orig-keychains.txt"
 
   # 受保护正式发布任务：仅稳定 vX.Y.Z 标签推送且 verify 通过后才进入受限 release 环境。
   publish:
@@ -147,63 +305,166 @@ jobs:
             exit 1
           fi
 
-      - name: Configure optional Apple signing certificate in ephemeral keychain
-        id: apple_sign
+      # 最小密钥暴露面：仅本打包签名步骤接触代码签名证书 Secrets；签名完成后立即恢复钥匙串搜索列表并删除临时钥匙串，再以干净环境验证签名与 DR，绝不回退临时签名。
+      - name: Build universal app, sign with protected certificate, verify & package DMG
+        id: pkg
         shell: bash
         env:
+          VERSION: ${{ steps.meta.outputs.version }}
           CERT_P12_B64: ${{ secrets.APPLE_SIGNING_CERT_P12 }}
           CERT_PASSWORD: ${{ secrets.APPLE_SIGNING_CERT_PASSWORD }}
           CERT_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
         run: |
           set +x
           set -euo pipefail
-          if [[ -z "${CERT_P12_B64:-}" || -z "${CERT_IDENTITY:-}" ]]; then
-            echo "sign_id=-" >> "$GITHUB_OUTPUT"
-            echo "signing_mode=adhoc" >> "$GITHUB_OUTPUT"
-            echo "Using ad-hoc code signing (SIGN_ID=-); updater trusts embedded Ed25519 manifest signature."
-            exit 0
+          umask 077
+
+          CERT_IDENTITY="$(printf '%s' "${CERT_IDENTITY:-}" | tr -d '\r\n')"
+          HAS_P12=0
+          HAS_PASS=0
+          HAS_ID=0
+          [[ -n "${CERT_P12_B64:-}" ]] && HAS_P12=1
+          [[ -n "${CERT_PASSWORD:-}" ]] && HAS_PASS=1
+          [[ -n "${CERT_IDENTITY:-}" ]] && HAS_ID=1
+          if [[ "$HAS_P12" -ne 1 || "$HAS_PASS" -ne 1 || "$HAS_ID" -ne 1 ]]; then
+            echo "::error::Missing required code signing secrets in protected 'release' environment (p12=${HAS_P12}, password=${HAS_PASS}, identity=${HAS_ID}). Ad-hoc fallback is forbidden for formal releases."
+            exit 1
+          fi
+          if [[ "$CERT_IDENTITY" == "-" ]]; then
+            echo "::error::APPLE_SIGNING_IDENTITY cannot be '-' (ad-hoc signing is forbidden for formal releases)."
+            exit 1
           fi
 
           KC_PATH="$RUNNER_TEMP/focuskey-ci-signing.keychain-db"
           P12_PATH="$RUNNER_TEMP/focuskey-ci-cert.p12"
-          KC_PASS="$(openssl rand -base64 32)"
-          trap 'rm -f "$P12_PATH"' EXIT
+          ORIG_KC_FILE="$RUNNER_TEMP/publish-orig-keychains.txt"
+          rm -f "$KC_PATH" "$P12_PATH" "$ORIG_KC_FILE"
 
-          printf '%s' "$CERT_P12_B64" | base64 --decode > "$P12_PATH"
+          ORIG_KCS=()
+          while IFS= read -r line; do
+            kc="$(printf '%s\n' "$line" | sed -E 's/^[[:space:]]*"(.*)"[[:space:]]*$/\1/')"
+            if [[ -n "$kc" ]]; then
+              ORIG_KCS+=("$kc")
+              printf '%s\n' "$kc" >> "$ORIG_KC_FILE"
+            fi
+          done < <(security list-keychains -d user)
+
+          MOUNT_POINT=""
+          cleanup_signing() {
+            if [[ -n "$MOUNT_POINT" ]]; then
+              hdiutil detach "$MOUNT_POINT" -quiet >/dev/null 2>&1 || hdiutil detach "$MOUNT_POINT" -force -quiet >/dev/null 2>&1 || true
+            fi
+            if [[ ${#ORIG_KCS[@]} -gt 0 ]]; then
+              security list-keychains -d user -s "${ORIG_KCS[@]}" >/dev/null 2>&1 || true
+            fi
+            if [[ -f "$KC_PATH" ]]; then
+              security delete-keychain "$KC_PATH" >/dev/null 2>&1 || true
+              rm -f "$KC_PATH"
+            fi
+            rm -f "$P12_PATH" "$RUNNER_TEMP/publish-dmg-attach.plist"
+          }
+          trap cleanup_signing EXIT
+
+          printf '%s' "$CERT_P12_B64" | tr -d '\r\n ' | base64 --decode > "$P12_PATH"
           chmod 0600 "$P12_PATH"
+
+          KC_PASS="$(openssl rand -hex 24)"
           security create-keychain -p "$KC_PASS" "$KC_PATH"
           security set-keychain-settings -lut 1800 "$KC_PATH"
           security unlock-keychain -p "$KC_PASS" "$KC_PATH"
-          security import "$P12_PATH" -P "${CERT_PASSWORD:-}" -A -t cert -f pkcs12 -k "$KC_PATH"
-          security set-key-partition-list -S apple-tool:,apple:,codesign: -k "$KC_PASS" "$KC_PATH" >/dev/null
-          security list-keychains -d user -s "$KC_PATH" "$(security default-keychain -d user | tr -d '\" ')"
+          if [[ ${#ORIG_KCS[@]} -gt 0 ]]; then
+            security list-keychains -d user -s "$KC_PATH" "${ORIG_KCS[@]}"
+          else
+            security list-keychains -d user -s "$KC_PATH"
+          fi
+          security import "$P12_PATH" -P "$CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KC_PATH"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KC_PASS" "$KC_PATH" >/dev/null
+
+          # 立即清除 .p12 文件与证书密码环境变量，确保后续编译与打包子进程不接触敏感凭据。
           rm -f "$P12_PATH"
+          unset CERT_P12_B64 CERT_PASSWORD KC_PASS
 
-          echo "sign_id=$CERT_IDENTITY" >> "$GITHUB_OUTPUT"
-          echo "signing_mode=apple-cert" >> "$GITHUB_OUTPUT"
-          echo "Configured ephemeral Apple signing keychain."
+          ID_LIST="$(security find-identity -p codesigning "$KC_PATH")"
+          MATCH_LINE="$(printf '%s\n' "$ID_LIST" | grep -iF -m 1 "$CERT_IDENTITY" || true)"
+          if [[ -z "$MATCH_LINE" ]]; then
+            echo "::error::Configured APPLE_SIGNING_IDENTITY was not found in the ephemeral signing keychain."
+            exit 1
+          fi
+          CERT_SHA1_LOWER="$(printf '%s\n' "$MATCH_LINE" | sed -E 's/^[[:space:]]*[0-9]+\)[[:space:]]+([0-9A-Fa-f]{40})[[:space:]].*/\1/' | tr 'A-F' 'a-f')"
+          CERT_CN="$(printf '%s\n' "$MATCH_LINE" | sed -E 's/^[^"]*"([^"]+)".*/\1/')"
+          if [[ ! "$CERT_SHA1_LOWER" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Failed to parse 40-character SHA-1 fingerprint from imported signing identity."
+            exit 1
+          fi
+          if [[ "$CERT_IDENTITY" =~ ^[0-9A-Fa-f]{40}$ ]]; then
+            EXPECTED_ID_LOWER="$(printf '%s' "$CERT_IDENTITY" | tr 'A-F' 'a-f')"
+            if [[ "$CERT_SHA1_LOWER" != "$EXPECTED_ID_LOWER" ]]; then
+              echo "::error::Imported identity SHA-1 does not match configured APPLE_SIGNING_IDENTITY."
+              exit 1
+            fi
+          fi
+          if [[ "$CERT_IDENTITY" == "Developer ID Application"* || "$CERT_CN" == "Developer ID Application"* ]]; then
+            SIGNING_MODE="developer-id"
+          else
+            SIGNING_MODE="self-signed"
+          fi
 
-      - name: Build universal app and updater-compatible DMG
-        id: pkg
-        shell: bash
-        env:
-          VERSION: ${{ steps.meta.outputs.version }}
-          SIGN_ID: ${{ steps.apple_sign.outputs.sign_id }}
-        run: |
-          set -euo pipefail
           DIST_DIR="$RUNNER_TEMP/focuskey-release-dist"
           rm -rf "$DIST_DIR"
           mkdir -p "$DIST_DIR"
-          bash Tools/package-release.sh --isolated --expected-version "$VERSION" --output-dir "$DIST_DIR"
+          SIGN_ID="$CERT_IDENTITY" bash Tools/package-release.sh --isolated --expected-version "$VERSION" --output-dir "$DIST_DIR"
+
+          # 签名打包完成后立即恢复用户钥匙串搜索列表并删除临时钥匙串，再在干净环境中核验签名与 DR。
+          if [[ ${#ORIG_KCS[@]} -gt 0 ]]; then
+            security list-keychains -d user -s "${ORIG_KCS[@]}"
+          fi
+          security delete-keychain "$KC_PATH" >/dev/null 2>&1 || true
+          rm -f "$KC_PATH"
+          if [[ -f "$KC_PATH" ]]; then
+            echo "::error::Failed to delete ephemeral signing keychain."
+            exit 1
+          fi
+
           DMG_NAME="FocusKey-${VERSION}-universal.dmg"
           DMG_PATH="$DIST_DIR/$DMG_NAME"
           SHA_PATH="$DIST_DIR/${DMG_NAME}.sha256"
+
+          ATTACH_PLIST="$RUNNER_TEMP/publish-dmg-attach.plist"
+          hdiutil attach "$DMG_PATH" -nobrowse -readonly -noautoopen -plist > "$ATTACH_PLIST"
+          MOUNT_POINT="$(python3 -c 'import plistlib,sys; p=plistlib.load(open(sys.argv[1],"rb")); print(next(e["mount-point"] for e in p.get("system-entities",[]) if "mount-point" in e))' "$ATTACH_PLIST")"
+          rm -f "$ATTACH_PLIST"
+          MOUNTED_APP="$MOUNT_POINT/FocusKey.app"
+
+          codesign --verify --deep --strict --verbose=2 "$MOUNTED_APP"
+          DR_OUT="$(codesign -d -r- "$MOUNTED_APP" 2>&1)"
+          if printf '%s\n' "$DR_OUT" | grep -qi 'cdhash'; then
+            echo "::error::Signed FocusKey.app unexpectedly fell back to ad-hoc cdhash designated requirement!"
+            exit 1
+          fi
+          if [[ "$SIGNING_MODE" == "developer-id" ]]; then
+            if ! printf '%s\n' "$DR_OUT" | grep -Fq 'anchor apple generic'; then
+              echo "::error::Developer ID signed FocusKey.app is missing expected anchor apple generic requirement."
+              exit 1
+            fi
+          else
+            EXPECTED_DR="designated => identifier \"com.geekmai.focuskey\" and certificate leaf = H\"${CERT_SHA1_LOWER}\""
+            if ! printf '%s\n' "$DR_OUT" | grep -Fq "$EXPECTED_DR"; then
+              echo "::error::Signed FocusKey.app designated requirement does not match expected certificate leaf SHA-1."
+              exit 1
+            fi
+          fi
+
+          hdiutil detach "$MOUNT_POINT" -quiet || hdiutil detach "$MOUNT_POINT" -force -quiet
+          MOUNT_POINT=""
+
           SHA_HEX="$(awk '{print $1}' "$SHA_PATH")"
+          echo "signing_mode=$SIGNING_MODE" >> "$GITHUB_OUTPUT"
           echo "dist_dir=$DIST_DIR" >> "$GITHUB_OUTPUT"
           echo "dmg_name=$DMG_NAME" >> "$GITHUB_OUTPUT"
           echo "dmg_path=$DMG_PATH" >> "$GITHUB_OUTPUT"
           echo "sha_path=$SHA_PATH" >> "$GITHUB_OUTPUT"
           echo "dmg_sha256=$SHA_HEX" >> "$GITHUB_OUTPUT"
+          echo "Built, signed, and verified FocusKey ${VERSION} (mode=${SIGNING_MODE}, clean-keychain=ok)."
 
       - name: Precompile ReleaseManifestTool without secrets
         id: tool
@@ -267,7 +528,7 @@ jobs:
           DMG_NAME: ${{ steps.pkg.outputs.dmg_name }}
           DMG_SHA256: ${{ steps.pkg.outputs.dmg_sha256 }}
           MANIFEST_NAME: ${{ steps.manifest.outputs.manifest_name }}
-          SIGNING_MODE: ${{ steps.apple_sign.outputs.signing_mode }}
+          SIGNING_MODE: ${{ steps.pkg.outputs.signing_mode }}
         run: |
           set -euo pipefail
           NOTES_PATH="$RUNNER_TEMP/release-notes.md"
@@ -284,10 +545,13 @@ jobs:
           EOF
           fi
 
-          if [[ "$SIGNING_MODE" == "adhoc" ]]; then
-            SIGN_NOTE="此版本使用临时签名，未经 Apple 公证；通用镜像附带 Ed25519 发布签名清单（绑定整包 DMG SHA-256、版本、双架构与最低系统版本，由应用内更新器校验镜像并核对本机架构切片代码摘要）。首次打开可能被 macOS 拦截，请先核实来源并参阅 [Apple 的安全打开说明](https://support.apple.com/zh-cn/102445)。更新后如自动聚焦或键盘增强未生效，请在「系统设置 → 隐私与安全性 → 辅助功能」中重新勾选 FocusKey。"
+          if [[ "$SIGNING_MODE" == "self-signed" ]]; then
+            SIGN_NOTE="此版本使用固定自签名代码签名证书（未经 Apple 公证），并附带 Ed25519 发布签名清单（绑定整包 DMG SHA-256、版本、双架构与最低系统版本，由应用内更新器校验镜像并核对本机架构切片代码摘要）。首次通过浏览器手动下载打开仍需先核实来源并参阅 [Apple 的安全打开说明](https://support.apple.com/zh-cn/102445) 放行一次；此后通过应用内自动更新将保留辅助功能权限且不再触发 Gatekeeper。"
+          elif [[ "$SIGNING_MODE" == "developer-id" ]]; then
+            SIGN_NOTE="此版本使用 Developer ID 证书签名并附带 Ed25519 发布签名清单供应用内更新器验签。更新后如自动聚焦或键盘增强未生效，请在「系统设置 → 隐私与安全性 → 辅助功能」中重新核对授权。"
           else
-            SIGN_NOTE="此版本已附带 Ed25519 发布签名清单供应用内更新器验签。更新后如自动聚焦或键盘增强未生效，请在「系统设置 → 隐私与安全性 → 辅助功能」中重新核对授权。"
+            echo "::error::Unexpected SIGNING_MODE: ${SIGNING_MODE}"
+            exit 1
           fi
 
           cat >> "$NOTES_PATH" <<EOF
@@ -427,6 +691,15 @@ jobs:
         if: always()
         shell: bash
         run: |
+          if [[ -f "$RUNNER_TEMP/publish-orig-keychains.txt" ]]; then
+            RESTORE_KCS=()
+            while IFS= read -r kc; do
+              [[ -n "$kc" ]] && RESTORE_KCS+=("$kc")
+            done < "$RUNNER_TEMP/publish-orig-keychains.txt"
+            if [[ ${#RESTORE_KCS[@]} -gt 0 ]]; then
+              security list-keychains -d user -s "${RESTORE_KCS[@]}" >/dev/null 2>&1 || true
+            fi
+          fi
           rm -rf "$RUNNER_TEMP/focuskey-release-dist" \
             "$RUNNER_TEMP/ReleaseManifestTool" \
             "$RUNNER_TEMP/release-notes.md" \
@@ -436,6 +709,8 @@ jobs:
             "$RUNNER_TEMP/published-release.json" \
             "$RUNNER_TEMP/latest-release.json" \
             "$RUNNER_TEMP/tag-ref.json" \
+            "$RUNNER_TEMP/publish-dmg-attach.plist" \
+            "$RUNNER_TEMP/publish-orig-keychains.txt" \
             "$RUNNER_TEMP/focuskey-ci-cert.p12"
           if [[ -f "$RUNNER_TEMP/focuskey-ci-signing.keychain-db" ]]; then
             security delete-keychain "$RUNNER_TEMP/focuskey-ci-signing.keychain-db" >/dev/null 2>&1 || true
