@@ -584,7 +584,11 @@ struct GeneralSettingsPage: View {
             } header: {
                 Text("系统权限")
             } footer: {
-                Text("辅助功能用于 ChatGPT、豆包与微信的输入框聚焦及 Hyper / Meh / Vim 按键映射。输入监控默认关闭，仅在你主动开启「按键显示」并授权后于内存短暂显示按键，停留与淡出结束后立即清除，绝不写入日志或文件。更改系统设置后返回此窗口即可自动同步状态。")
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("• 辅助功能：用于聊天应用输入框聚焦与按键映射。")
+                    Text("• 输入监控：默认关闭；开启「按键显示」后仅内存短暂显示，绝不记录输入。")
+                    Text("• 状态同步：在系统设置中更改权限后，返回本窗口即可自动刷新。")
+                }
             }
         }
         .formStyle(.grouped)
