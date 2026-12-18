@@ -98,6 +98,7 @@ jobs:
             echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           fi
           echo "version=$PLIST_VER" >> "$GITHUB_OUTPUT"
+          echo "min_os=$MIN_OS" >> "$GITHUB_OUTPUT"
           echo "Validated FocusKey $PLIST_VER ($BUILD_NUM), minOS=$MIN_OS"
 
       - name: Run isolated updater regression tests and builds
@@ -343,6 +344,7 @@ jobs:
           fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "min_os=$MIN_OS" >> "$GITHUB_OUTPUT"
 
       - name: Guard against duplicate or overwriting GitHub Release
         shell: bash
@@ -582,6 +584,7 @@ jobs:
         env:
           TAG: ${{ steps.meta.outputs.tag }}
           VERSION: ${{ steps.meta.outputs.version }}
+          MIN_OS: ${{ steps.meta.outputs.min_os }}
           DMG_NAME: ${{ steps.pkg.outputs.dmg_name }}
           DMG_SHA256: ${{ steps.pkg.outputs.dmg_sha256 }}
           MANIFEST_NAME: ${{ steps.manifest.outputs.manifest_name }}
@@ -598,7 +601,7 @@ jobs:
 
           ## 安装与升级
 
-          适用于 macOS 14 及以上，支持 Apple 芯片和 Intel。退出旧版，打开 DMG，将 FocusKey 拖入 Applications，再从「应用程序」启动。
+          适用于 macOS ${MIN_OS} 及以上，支持 Apple 芯片和 Intel。退出旧版，打开 DMG，将 FocusKey 拖入 Applications，再从「应用程序」启动。
           EOF
           fi
 
