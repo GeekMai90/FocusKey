@@ -4,6 +4,12 @@
 
 一款轻量的 macOS 菜单栏工具。按一下快捷键，呼出聊天应用并聚焦当前对话的输入框。应用在前台时，再按同一快捷键即可隐藏。
 
+**[下载 FocusKey 0.6.0（DMG）](https://github.com/GeekMai90/FocusKey/releases/download/v0.6.0/FocusKey-0.6.0-universal.dmg)** · [全部版本](https://github.com/GeekMai90/FocusKey/releases)
+
+适用于 macOS 14 及以上，支持 Apple 芯片和 Intel。打开 DMG，将 FocusKey 拖入 Applications 文件夹，再从「应用程序」启动。
+
+此版本使用临时签名，未经 Apple 公证。首次打开可能被 macOS 拦截。请先核实下载来源，再参阅 [Apple 的安全打开说明](https://support.apple.com/zh-cn/102445)。
+
 ## 支持的应用
 
 | 应用 | 默认快捷键 | 应用标识 |
