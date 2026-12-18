@@ -1,13 +1,17 @@
 # FocusKey - 用户自选应用的快捷启动器，ChatGPT、豆包和微信可单独开启输入框聚焦
-Swift 5 语言模式 + AppKit + ServiceManagement + Carbon HotKey + Core Graphics 事件过滤 + hidutil + macOS Accessibility，最低 macOS 14。
+Swift 5 语言模式 + AppKit + ServiceManagement + Carbon HotKey + Core Graphics 事件过滤 + hidutil + macOS Accessibility + CryptoKit + Security，最低 macOS 14。
 <directory>
-Sources/ - 菜单栏与可选键盘增强、按需启动的窗口进程、应用启动器、独立设置页、快捷键与输入框识别，详见 Sources/AGENTS.md
-build/ - 本地生成的应用包与可选的 sign-id 签名身份，不提交
+.github/ - GitHub Actions 最小权限验证、无密演练与稳定标签自动发布流水线，详见 .github/AGENTS.md
+Sources/ - 菜单栏与可选键盘增强、GitHub 更新检查与安全自更新、按需启动的窗口进程、应用启动器、独立设置页、快捷键与输入框识别，详见 Sources/AGENTS.md
+Tools/ - 通用发布打包、Ed25519 清单签名/验签/干跑工具与一次性 GitHub 受保护环境配置脚本，不参与主应用编译，详见 Tools/AGENTS.md
+Tests/ - 隔离运行的更新器回归测试套件与执行脚本，不触碰已安装应用、运行实例与用户下载目录，详见 Tests/AGENTS.md
+docs/ - 中文自动发布、签名策略说明与版本发布说明，详见 docs/AGENTS.md
+build/ - 本地生成的应用包、安装包与可选的 sign-id 签名身份，不提交
 </directory>
 <config>
 Info.plist - 菜单栏应用身份、应用图标声明与系统版本
 FocusKey.icns - 访达和系统设置使用的多尺寸彩色图标，构建时复制到 Resources，菜单栏仍由 FocusMark 单独绘制
-build.sh - 编译并签名本机应用，依次使用 SIGN_ID、build/sign-id、临时签名
+build.sh - 编译并签名本机或通用应用（可选 UNIVERSAL=1），依次使用 SIGN_ID、build/sign-id、临时签名
 README.md - 安装、授权与试用说明
 FocusKey.png - GitHub 项目介绍使用的图标预览
 LICENSE - MIT 开源许可证

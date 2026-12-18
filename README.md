@@ -4,11 +4,11 @@
 
 一款轻量的 macOS 菜单栏快捷启动器。按一下快捷键启动或呼出应用，再按即可隐藏。部分聊天应用还可以自动聚焦当前对话的输入框。
 
-**[下载 FocusKey 0.7.0（DMG）](https://github.com/GeekMai90/FocusKey/releases/download/v0.7.0/FocusKey-0.7.0-universal.dmg)** · [全部版本](https://github.com/GeekMai90/FocusKey/releases)
+**[下载 FocusKey 0.8.0（DMG）](https://github.com/GeekMai90/FocusKey/releases/download/v0.8.0/FocusKey-0.8.0-universal.dmg)** · [全部版本](https://github.com/GeekMai90/FocusKey/releases)
 
-适用于 macOS 14 及以上，支持 Apple 芯片和 Intel。打开 DMG，将 FocusKey 拖入 Applications 文件夹，再从「应用程序」启动。
+适用于 macOS 14 及以上，支持 Apple 芯片和 Intel。打开 DMG，将 FocusKey 拖入 Applications 文件夹，再从「应用程序」启动。从 v0.7.0 升级请先退出旧版后手动替换；安装 0.8.0 后可在菜单栏右键或设置页内检查更新，由内嵌 Ed25519 正式公钥验证发布签名清单并支持原子替换与失败自动回滚。
 
-此版本使用临时签名，未经 Apple 公证。首次打开可能被 macOS 拦截。请先核实下载来源，再参阅 [Apple 的安全打开说明](https://support.apple.com/zh-cn/102445)。
+此版本使用临时签名，未经 Apple 公证。首次打开可能被 macOS 拦截。请先核实下载来源，再参阅 [Apple 的安全打开说明](https://support.apple.com/zh-cn/102445)。升级或切换签名身份后，如自动聚焦或键盘增强未生效，请在「系统设置 → 隐私与安全性 → 辅助功能」中重新勾选 FocusKey。自动发布与签名说明详见 [docs/RELEASE.md](docs/RELEASE.md)。
 
 ## 自动聚焦输入框
 

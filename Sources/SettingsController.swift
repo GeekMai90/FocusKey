@@ -69,6 +69,8 @@ private enum Columns {
 
 final class SettingsController: NSViewController {
     private var apps: [AppEntry]
+    private let parentPID: pid_t
+    private let requiresVerifiedParent: Bool
     private var options: SystemOptions?
     private var keyboard: KeyboardOptions?
     private var rowViews = [String: ApplicationRow]()
@@ -79,8 +81,10 @@ final class SettingsController: NSViewController {
     private let scroll = NSScrollView()
     private let rows = TopDownView()
     private let headerHeight: CGFloat = 38
-    init(apps: [AppEntry]) {
+    init(apps: [AppEntry], parentPID: pid_t = 0, requiresVerifiedParent: Bool = false) {
         self.apps = apps
+        self.parentPID = parentPID
+        self.requiresVerifiedParent = requiresVerifiedParent
         super.init(nibName: nil, bundle: nil)
     }
     required init?(coder: NSCoder) { nil }
@@ -149,10 +153,12 @@ final class SettingsController: NSViewController {
 
     private func ensureSettingsViews() {
         guard options == nil else { return }
-        let sys = SystemOptions(frame: NSRect(x: 20, y: 54, width: Columns.width, height: 92))
+        let sys = SystemOptions(frame: NSRect(x: 20, y: 54, width: Columns.width, height: 138))
+        sys.parentPID = parentPID
+        sys.requiresVerifiedParent = requiresVerifiedParent
         sys.configure()
         root.addSubview(sys)
-        let kb = KeyboardOptions(frame: NSRect(x: 20, y: 168, width: Columns.width, height: 328))
+        let kb = KeyboardOptions(frame: NSRect(x: 20, y: 208, width: Columns.width, height: 292))
         kb.configure()
         root.addSubview(kb)
         options = sys
@@ -166,11 +172,17 @@ final class SettingsController: NSViewController {
     }
 
     func stopRecording() { apps.forEach { $0.shortcut.stop() } }
+    func cancelUpdate() { options?.cancelUpdate() }
 
     @objc func showSettings() {
         stopRecording()
         showPage(settings: true)
         refresh()
+    }
+
+    func showUpdateCheck() {
+        showSettings()
+        options?.checkForUpdates(presentIfAvailable: true)
     }
 
     @objc func showLauncher() { showPage(settings: false) }
