@@ -580,14 +580,6 @@ struct ScreenKeySettingsFormView: View {
     var body: some View {
         Form {
             Section {
-                Toggle(isOn: Binding(get: { store.enabled }, set: { store.setEnabled($0) })) {
-                    SettingsRowLabel(
-                        title: "启用屏幕键显示",
-                        subtitle: "在屏幕浮层短暂显示按下的组合键与点击"
-                    )
-                }
-                .toggleStyle(.switch)
-
                 HStack(spacing: 12) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("全局切换快捷键")
@@ -598,7 +590,7 @@ struct ScreenKeySettingsFormView: View {
                                 .font(.caption)
                                 .foregroundStyle(.orange)
                         } else {
-                            Text("点击右侧胶囊录制组合键，按 Esc 取消；仅保存键码与修饰键")
+                            Text("按下快捷键或在菜单栏中开启 / 关闭屏幕键显示")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -636,8 +628,9 @@ struct ScreenKeySettingsFormView: View {
                 Text("屏幕键显示")
             } footer: {
                 VStack(alignment: .leading, spacing: 4) {
+                    Text("• 快捷键：点击快捷键胶囊即可录制全局组合键，按 Esc 取消；仅保存键码与修饰键。")
                     Text("• 内存绘制：按键仅用于浮层展示，停留与淡出结束后立即清除。")
-                    Text("• 自动暂停：安全输入、权限撤销或关闭开关时立即停止监听。")
+                    Text("• 自动暂停：安全输入、权限撤销或关闭显示时立即停止监听。")
                     if !store.shortcutMessage.isEmpty {
                         Text("• 已保存：\(store.shortcutMessage)")
                     }
