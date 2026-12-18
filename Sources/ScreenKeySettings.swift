@@ -23,6 +23,7 @@ final class ScreenKeySettingsStore: ObservableObject {
     @Published var toggleKey: UInt32? = UInt32(kVK_ANSI_K)
     @Published var recordingShortcut = false
     @Published var shortcutError = ""
+    @Published var syncError = ""
     @Published var permission: ScreenKeyPermission = .unknown
     @Published var secureInputEnabled = false
 
@@ -156,64 +157,115 @@ final class ScreenKeySettingsStore: ObservableObject {
         enabled = value ? (committed && state.enabled) : state.enabled
         if committed {
             shortcutError = ""
+            syncError = ""
         } else {
             shortcutError = value
                 ? "启用失败：偏好同步或与后台通信失败，已保持关闭"
-                : "关闭未确认：与后台通信或偏好同步失败，已触发安全停用"
+                : "关闭未确认：偏好同步或与后台通信失败，后台已触发安全停用"
         }
         refreshPermission()
     }
 
     func setMode(_ value: ScreenKeyDisplayMode) {
-        mode = value
-        ScreenKeyPreferences.set(value.rawValue, for: "mode")
+        if ScreenKeyPreferences.set(value.rawValue, for: "mode") {
+            mode = value
+            syncError = ""
+        } else {
+            syncError = "显示范围未确认：偏好同步或与后台通信失败"
+            refresh()
+        }
     }
 
     func setVisualizer(_ value: ScreenKeyVisualizer) {
-        visualizer = value
-        ScreenKeyPreferences.set(value.rawValue, for: "visualizer")
+        if ScreenKeyPreferences.set(value.rawValue, for: "visualizer") {
+            visualizer = value
+            syncError = ""
+        } else {
+            syncError = "可视化样式未确认：偏好同步或与后台通信失败"
+            refresh()
+        }
     }
 
     func setFontSize(_ value: Double) {
-        fontSize = value
-        ScreenKeyPreferences.set(value, for: "fontSize")
+        if ScreenKeyPreferences.set(value, for: "fontSize") {
+            fontSize = value
+            syncError = ""
+        } else {
+            syncError = "字体大小未确认：偏好同步或与后台通信失败"
+            refresh()
+        }
     }
 
     func setMouseClicks(_ value: Bool) {
-        mouseClicks = value
-        ScreenKeyPreferences.set(value, for: "mouseClicks")
+        if ScreenKeyPreferences.set(value, for: "mouseClicks") {
+            mouseClicks = value
+            syncError = ""
+        } else {
+            syncError = "鼠标点击设置未确认：偏好同步或与后台通信失败"
+            refresh()
+        }
     }
 
     func setBezelEnabled(_ value: Bool) {
-        bezelEnabled = value
-        ScreenKeyPreferences.set(value, for: "bezelEnabled")
+        if ScreenKeyPreferences.set(value, for: "bezelEnabled") {
+            bezelEnabled = value
+            syncError = ""
+        } else {
+            syncError = "浮层背景设置未确认：偏好同步或与后台通信失败"
+            refresh()
+        }
     }
 
     func setTextColor(_ color: Color) {
-        textColor = color
-        ScreenKeyPreferences.saveColor(NSColor(color), for: "textColor")
+        if ScreenKeyPreferences.saveColor(NSColor(color), for: "textColor") {
+            textColor = color
+            syncError = ""
+        } else {
+            syncError = "文字颜色未确认：偏好同步或与后台通信失败"
+            refresh()
+        }
     }
 
     func setBezelColor(_ color: Color) {
-        bezelColor = color
-        ScreenKeyPreferences.saveColor(NSColor(color), for: "bezelColor")
+        if ScreenKeyPreferences.saveColor(NSColor(color), for: "bezelColor") {
+            bezelColor = color
+            syncError = ""
+        } else {
+            syncError = "背景颜色未确认：偏好同步或与后台通信失败"
+            refresh()
+        }
     }
 
     func setLinger(_ value: Double) {
-        linger = value
-        ScreenKeyPreferences.set(value, for: "linger")
+        if ScreenKeyPreferences.set(value, for: "linger") {
+            linger = value
+            syncError = ""
+        } else {
+            syncError = "停留时间未确认：偏好同步或与后台通信失败"
+            refresh()
+        }
     }
 
     func setFade(_ value: Double) {
-        fade = value
-        ScreenKeyPreferences.set(value, for: "fade")
+        if ScreenKeyPreferences.set(value, for: "fade") {
+            fade = value
+            syncError = ""
+        } else {
+            syncError = "淡出时间未确认：偏好同步或与后台通信失败"
+            refresh()
+        }
     }
 
     func setToggleShortcut(key: UInt32, modifiers: UInt32) {
-        toggleKey = key
-        toggleModifiers = modifiers
-        shortcutError = ""
-        ScreenKeyPreferences.saveToggleShortcut(key: key, modifiers: modifiers)
+        if ScreenKeyPreferences.saveToggleShortcut(key: key, modifiers: modifiers) {
+            toggleKey = key
+            toggleModifiers = modifiers
+            shortcutError = ""
+            syncError = ""
+        } else {
+            shortcutError = "快捷键未确认：偏好同步或与后台通信失败"
+            refresh()
+        }
     }
 
     func clearToggleShortcut() {
@@ -226,8 +278,9 @@ final class ScreenKeySettingsStore: ObservableObject {
         enabled = state.enabled
         if committed {
             shortcutError = ""
+            syncError = ""
         } else {
-            shortcutError = "关闭未确认：与后台通信或偏好同步失败，已触发安全停用"
+            shortcutError = "关闭未确认：偏好同步或与后台通信失败，后台已触发安全停用"
         }
         refreshPermission()
     }
@@ -285,6 +338,16 @@ struct ScreenKeySettingsFormView: View {
                         .buttonStyle(.plain)
                         .accessibilityLabel("清空全局切换快捷键")
                         .help("清空快捷键并关闭屏幕键显示")
+                    }
+                }
+
+                if !store.syncError.isEmpty {
+                    HStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                        Text(store.syncError)
+                            .font(.caption)
+                            .foregroundStyle(.orange)
                     }
                 }
 
