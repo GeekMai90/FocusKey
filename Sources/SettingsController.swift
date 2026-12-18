@@ -341,7 +341,15 @@ struct SettingsRootView: View {
     }
 }
 
-// MARK: - 快捷启动页（原生 Grouped Form + Inset List + 原生键帽录制器）
+// MARK: - 快捷启动页（原生 Grouped Form + 表头列对齐 + 原生键帽录制器）
+
+private enum LauncherColumns {
+    static let spacing: CGFloat = 12
+    static let shortcutWidth: CGFloat = 126
+    static let focusWidth: CGFloat = 52
+    static let enabledWidth: CGFloat = 52
+    static let menuWidth: CGFloat = 22
+}
 
 struct LauncherSettingsPage: View {
     @ObservedObject var store: SettingsAppStore
@@ -349,6 +357,8 @@ struct LauncherSettingsPage: View {
     var body: some View {
         Form {
             Section {
+                LauncherHeaderRowView()
+
                 if store.rows.isEmpty {
                     VStack(spacing: 10) {
                         Image(systemName: "square.grid.2x2")
@@ -398,6 +408,28 @@ struct LauncherSettingsPage: View {
     }
 }
 
+private struct LauncherHeaderRowView: View {
+    var body: some View {
+        HStack(spacing: LauncherColumns.spacing) {
+            Text("应用")
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Text("快捷键")
+                .frame(width: LauncherColumns.shortcutWidth, alignment: .center)
+            Text("聚焦")
+                .frame(width: LauncherColumns.focusWidth, alignment: .center)
+                .help("呼出应用时自动聚焦输入框")
+            Text("启用")
+                .frame(width: LauncherColumns.enabledWidth, alignment: .center)
+            Color.clear
+                .frame(width: LauncherColumns.menuWidth, height: 1)
+                .accessibilityHidden(true)
+        }
+        .font(.caption.weight(.medium))
+        .foregroundStyle(.secondary)
+        .padding(.vertical, 1)
+    }
+}
+
 private struct LauncherAppRowView: View {
     @ObservedObject var row: AppRowModel
     let beforeRecord: () -> Void
@@ -409,48 +441,48 @@ private struct LauncherAppRowView: View {
     }
 
     var body: some View {
-        HStack(spacing: 12) {
-            if let icon = ApplicationIconCache.icon(for: row.app.id) {
-                Image(nsImage: icon)
-                    .resizable()
-                    .interpolation(.high)
-                    .frame(width: 32, height: 32)
-                    .accessibilityHidden(true)
-            } else {
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .fill(Color.secondary.opacity(0.15))
-                    .frame(width: 32, height: 32)
-                    .overlay(
-                        Image(systemName: "app")
-                            .foregroundStyle(.secondary)
-                    )
-                    .accessibilityHidden(true)
-            }
+        HStack(spacing: LauncherColumns.spacing) {
+            HStack(spacing: 12) {
+                if let icon = ApplicationIconCache.icon(for: row.app.id) {
+                    Image(nsImage: icon)
+                        .resizable()
+                        .interpolation(.high)
+                        .frame(width: 32, height: 32)
+                        .accessibilityHidden(true)
+                } else {
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(Color.secondary.opacity(0.15))
+                        .frame(width: 32, height: 32)
+                        .overlay(
+                            Image(systemName: "app")
+                                .foregroundStyle(.secondary)
+                        )
+                        .accessibilityHidden(true)
+                }
 
-            VStack(alignment: .leading, spacing: 2) {
-                Text(row.app.name)
-                    .font(.body.weight(.medium))
-                    .foregroundStyle(titleDimmed ? .secondary : .primary)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .help(row.app.name)
-                if !row.error.isEmpty {
-                    Text(row.error)
-                        .font(.caption2)
-                        .foregroundStyle(.orange)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(row.app.name)
+                        .font(.body.weight(.medium))
+                        .foregroundStyle(titleDimmed ? .secondary : .primary)
                         .lineLimit(1)
                         .truncationMode(.tail)
-                        .help(row.error)
-                } else if row.supportsFocus {
-                    Text(row.focusEnabled ? "呼出时自动聚焦输入框" : "支持输入框自动聚焦")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                        .help(row.app.name)
+                    if !row.error.isEmpty {
+                        Text(row.error)
+                            .font(.caption2)
+                            .foregroundStyle(.orange)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .help(row.error)
+                    } else if row.supportsFocus {
+                        Text(row.focusEnabled ? "呼出时自动聚焦输入框" : "支持输入框自动聚焦")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
                 }
             }
-            .frame(minWidth: 100, alignment: .leading)
-
-            Spacer(minLength: 8)
+            .frame(maxWidth: .infinity, alignment: .leading)
 
             ShortcutCapsRepresentable(
                 appName: row.app.name,
@@ -461,28 +493,21 @@ private struct LauncherAppRowView: View {
                     row.app.shortcut.record()
                 }
             )
-            .frame(width: 126, height: 32)
+            .frame(width: LauncherColumns.shortcutWidth, height: 32)
 
             Group {
                 if row.supportsFocus {
-                    HStack(spacing: 5) {
-                        Text("聚焦")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                            .fixedSize(horizontal: true, vertical: false)
-                        Toggle(
-                            "",
-                            isOn: Binding(
-                                get: { row.focusEnabled },
-                                set: { row.setFocusEnabled($0, onSave: onSaveFocus) }
-                            )
+                    Toggle(
+                        "",
+                        isOn: Binding(
+                            get: { row.focusEnabled },
+                            set: { row.setFocusEnabled($0, onSave: onSaveFocus) }
                         )
-                        .labelsHidden()
-                        .toggleStyle(.switch)
-                        .controlSize(.small)
-                        .accessibilityLabel(row.app.name + " 自动聚焦输入框")
-                    }
+                    )
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .accessibilityLabel(row.app.name + " 自动聚焦输入框")
                     .help("呼出时自动聚焦主聊天框，需要在通用中授权辅助功能")
                 } else {
                     Color.clear
@@ -490,7 +515,7 @@ private struct LauncherAppRowView: View {
                         .accessibilityHidden(true)
                 }
             }
-            .frame(width: 80, alignment: .trailing)
+            .frame(width: LauncherColumns.focusWidth, alignment: .center)
 
             Toggle(
                 "",
@@ -505,6 +530,7 @@ private struct LauncherAppRowView: View {
             .disabled(row.label.isEmpty)
             .accessibilityLabel("启用" + row.app.name)
             .help(row.label.isEmpty ? "请先录制快捷键" : "启用或暂停该应用快捷键")
+            .frame(width: LauncherColumns.enabledWidth, alignment: .center)
 
             Menu {
                 Button("试用呼出") {
@@ -523,6 +549,7 @@ private struct LauncherAppRowView: View {
             .menuStyle(.borderlessButton)
             .menuIndicator(.hidden)
             .fixedSize()
+            .frame(width: LauncherColumns.menuWidth, alignment: .center)
             .accessibilityLabel(row.app.name + " 更多操作")
             .help("试用呼出或移除应用")
         }
