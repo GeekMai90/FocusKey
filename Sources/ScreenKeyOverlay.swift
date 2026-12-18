@@ -1,7 +1,7 @@
 /**
  * [INPUT]: 按键显示服务的组合键标签数组、修饰键状态、已授权开启提示与外观偏好
  * [OUTPUT]: 可拖动、非激活、内容自适应紧致尺寸的原生液态玻璃（macOS 26 NSGlassEffectView / 旧版 NSVisualEffectView）浮层
- * [POS]: 独占所有屏幕文本生命周期：Default/Minimal 淡出结束调用 clear() 释放全部状态并隐藏面板；Svelte 停留淡出清除按键文本与提示并保留实时修饰键 HUD 与底板；调用 clear()（含停用、检测到失权/安全输入、休眠、IPC 异常或切离 Svelte）时立即释放全部 token、修饰符与提示字符串并隐藏面板，仅持久化用户拖动后的浮层坐标
+ * [POS]: 独占所有屏幕文本生命周期：Default/Minimal 淡出结束调用 clear() 释放全部状态并隐藏面板；Svelte 停留淡出清除按键文本与提示并保留实时修饰键 HUD 与底板；切离 Svelte 时仅在当前无按键文本与开启提示时立即调用 clear()（有文本或提示时走淡出后再 clear()）；调用 clear()（含停用、检测到失权/安全输入、休眠或 IPC 终止性故障）时立即释放全部 token、修饰符与提示字符串并隐藏面板，仅持久化用户拖动后的浮层坐标
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
 import AppKit
