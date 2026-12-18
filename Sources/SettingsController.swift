@@ -334,7 +334,10 @@ struct SettingsRootView: View {
         case .keyboard:
             KeyboardSettingsPage(store: store.system)
         case .screenKey:
-            ScreenKeySettingsFormView(store: store.screenKey)
+            ScreenKeySettingsFormView(
+                store: store.screenKey,
+                onOpenGeneralSettings: { store.select(.general) }
+            )
         case .about:
             AboutSettingsView(system: store.system)
         }

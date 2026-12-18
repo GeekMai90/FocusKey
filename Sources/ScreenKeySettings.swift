@@ -1,7 +1,7 @@
 /**
- * [INPUT]: ScreenKeyPreferences、Input Monitoring 状态、分布式状态通知与 AppKit/SwiftUI 原生控件
- * [OUTPUT]: 独立 ScreenKeySettingsView 及原生 macOS Grouped Form 版本的 ScreenKeySettingsFormView，配置开关、筛选、外观和切换热键
- * [POS]: 直接读写 ScreenKeyPreferences，不拥有主窗口或导航；原生表单在可见期间轮询权限状态并订阅分布式通知
+ * [INPUT]: ScreenKeyPreferences、Input Monitoring 状态、分布式状态通知、onOpenGeneralSettings 导航回调与 AppKit/SwiftUI 原生控件
+ * [OUTPUT]: 独立 ScreenKeySettingsView 及原生 macOS Grouped Form 版本的 ScreenKeySettingsFormView（仅未授权时引导前往通用页，已授权时隐藏权限行）
+ * [POS]: 直接读写 ScreenKeyPreferences 且不在按键显示页直接请求权限（通用页为输入监控唯一管理入口）；页面可见期间轮询权限状态并订阅分布式通知
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
 import AppKit
@@ -456,23 +456,8 @@ final class ScreenKeySettingsStore: ObservableObject {
 
     func setEnabled(_ value: Bool) {
         enabled = value
-        ScreenKeyPreferences.setEnabled(value)
+        ScreenKeyPreferences.setEnabled(value, requestPermission: false)
         refreshPermission()
-    }
-
-    func openOrRequestPermission() {
-        if ScreenKeyPermission.current != .unknown {
-            ScreenKeyPermission.openSettings()
-        } else {
-            ScreenKeyPermission.request()
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
-                guard let self else { return }
-                self.refreshPermission()
-                if ScreenKeyPermission.current != .granted {
-                    ScreenKeyPermission.openSettings()
-                }
-            }
-        }
     }
 
     func setMode(_ value: ScreenKeyDisplayMode) {
@@ -530,20 +515,7 @@ final class ScreenKeySettingsStore: ObservableObject {
 
 struct ScreenKeySettingsFormView: View {
     @ObservedObject var store: ScreenKeySettingsStore
-
-    private var permissionSummary: (text: String, color: Color) {
-        if store.secureInputEnabled {
-            return ("安全输入期间自动暂停监听并清空浮层", .orange)
-        }
-        switch store.permission {
-        case .granted:
-            return (store.enabled ? "已授权，仅在屏幕短暂显示按键" : "已授权（当前未启用监听）", .green)
-        case .denied:
-            return ("未授权，启用并授权后才会监听", .orange)
-        case .unknown:
-            return ("尚未决定，启用并授权后才会监听", .secondary)
-        }
-    }
+    let onOpenGeneralSettings: () -> Void
 
     var body: some View {
         Form {
@@ -556,22 +528,25 @@ struct ScreenKeySettingsFormView: View {
                 }
                 .toggleStyle(.switch)
 
-                HStack(spacing: 12) {
-                    let info = permissionSummary
-                    SettingsRowLabel(
-                        title: "输入监控权限",
-                        subtitle: info.text,
-                        icon: "hand.raised",
-                        iconTint: info.color
-                    )
-                    Spacer(minLength: 12)
-                    Button(store.permission == .granted ? "打开输入监控设置" : "请求 / 管理授权") {
-                        store.openOrRequestPermission()
+                if store.permission != .granted {
+                    HStack(spacing: 12) {
+                        SettingsRowLabel(
+                            title: "需要输入监控权限",
+                            subtitle: store.permission == .denied
+                                ? "当前未授权，请前往「通用」页允许 FocusKey 的输入监控权限"
+                                : "尚未授权，请前往「通用」页添加并允许 FocusKey 的输入监控权限",
+                            icon: "hand.raised",
+                            iconTint: store.permission == .denied ? .orange : .secondary
+                        )
+                        Spacer(minLength: 12)
+                        Button("前往通用设置") {
+                            onOpenGeneralSettings()
+                        }
+                        .controlSize(.small)
                     }
-                    .controlSize(.small)
                 }
             } header: {
-                Text("开关与权限")
+                Text("屏幕键显示")
             } footer: {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("• 内存绘制：按键仅用于浮层展示，停留与淡出结束后立即清除。")
