@@ -1,11 +1,12 @@
 /**
- * [INPUT]: ScreenKeyPreferences、Input Monitoring 状态、分布式状态通知与 AppKit 原生控件
- * [OUTPUT]: 可嵌入任意设置导航的独立自适应浅深色 ScreenKeySettingsView，配置开关、筛选、外观和切换热键
- * [POS]: 不拥有主窗口、导航或全局布局；父级只需按 preferredHeight 放置此内容视图并在切页/激活时刷新
+ * [INPUT]: ScreenKeyPreferences、Input Monitoring 状态、分布式状态通知与 AppKit/SwiftUI 原生控件
+ * [OUTPUT]: 独立 ScreenKeySettingsView 及原生 macOS Grouped Form 版本的 ScreenKeySettingsFormView，配置开关、筛选、外观和切换热键
+ * [POS]: 直接读写 ScreenKeyPreferences，不拥有主窗口或导航；原生表单在可见期间轮询权限状态并订阅分布式通知
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
 import AppKit
 import Carbon
+import SwiftUI
 
 final class ScreenKeySettingsView: NSView {
     static let preferredHeight: CGFloat = 400
@@ -364,5 +365,336 @@ private final class ScreenKeySettingsCard: NSView {
     override func viewDidChangeBackingProperties() {
         super.viewDidChangeBackingProperties()
         needsDisplay = true
+    }
+}
+
+// MARK: - 原生 SwiftUI Grouped Form 按键显示设置（与 ScreenKeyPreferences 单一数据源同步）
+
+final class ScreenKeySettingsStore: ObservableObject {
+    static let modifierChoices: [(title: String, value: UInt32)] = [
+        ("⌃", UInt32(controlKey)), ("⌥", UInt32(optionKey)), ("⌘", UInt32(cmdKey)),
+        ("⌃⌥", UInt32(controlKey | optionKey)), ("⌃⌘", UInt32(controlKey | cmdKey)),
+        ("⌥⌘", UInt32(optionKey | cmdKey)), ("⌃⌥⌘", UInt32(controlKey | optionKey | cmdKey)),
+        ("⇧⌃", UInt32(shiftKey | controlKey)), ("⇧⌥", UInt32(shiftKey | optionKey)),
+        ("⇧⌘", UInt32(shiftKey | cmdKey)), ("⇧⌃⌥", UInt32(shiftKey | controlKey | optionKey)),
+        ("⇧⌃⌘", UInt32(shiftKey | controlKey | cmdKey)), ("⇧⌥⌘", UInt32(shiftKey | optionKey | cmdKey)),
+        ("⇧⌃⌥⌘", UInt32(shiftKey | controlKey | optionKey | cmdKey))
+    ]
+
+    @Published var enabled = false
+    @Published var mode: ScreenKeyDisplayMode = .commandOnly
+    @Published var visualizer: ScreenKeyVisualizer = .default
+    @Published var fontSize: Double = 34
+    @Published var mouseClicks = false
+    @Published var bezelEnabled = true
+    @Published var textColor: Color = .white
+    @Published var bezelColor: Color = Color(nsColor: NSColor(calibratedWhite: 0.08, alpha: 0.88))
+    @Published var linger: Double = 1.2
+    @Published var fade: Double = 0.35
+    @Published var toggleModifiers: UInt32 = UInt32(controlKey | optionKey | cmdKey)
+    @Published var toggleKey: UInt32 = UInt32(kVK_ANSI_K)
+    @Published var permission: ScreenKeyPermission = .unknown
+    @Published var secureInputEnabled = false
+    @Published var shortcutMessage = ""
+
+    private var permissionTimer: Timer?
+
+    init() {
+        refresh()
+        let center = DistributedNotificationCenter.default()
+        center.addObserver(self, selector: #selector(refresh), name: ScreenKeyPreferences.changed, object: nil)
+        center.addObserver(self, selector: #selector(refresh), name: ScreenKeyPreferences.statusChanged, object: nil)
+    }
+
+    deinit {
+        stopPermissionPolling()
+        DistributedNotificationCenter.default().removeObserver(self)
+    }
+
+    func startPermissionPolling() {
+        refresh()
+        permissionTimer?.invalidate()
+        permissionTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            self?.refreshPermission()
+        }
+    }
+
+    func stopPermissionPolling() {
+        permissionTimer?.invalidate()
+        permissionTimer = nil
+    }
+
+    @objc func refresh() {
+        let apply = { [weak self] in
+            guard let self else { return }
+            self.enabled = ScreenKeyPreferences.enabled
+            self.mode = ScreenKeyPreferences.mode
+            self.visualizer = ScreenKeyPreferences.visualizer
+            self.fontSize = Double(ScreenKeyPreferences.fontSize)
+            self.mouseClicks = ScreenKeyPreferences.mouseClicks
+            self.bezelEnabled = ScreenKeyPreferences.bezelEnabled
+            self.textColor = Color(nsColor: ScreenKeyPreferences.textColor)
+            self.bezelColor = Color(nsColor: ScreenKeyPreferences.bezelColor)
+            self.linger = ScreenKeyPreferences.linger
+            self.fade = ScreenKeyPreferences.fade
+            let shortcut = ScreenKeyPreferences.toggleShortcut()
+            self.toggleModifiers = shortcut.modifiers
+            self.toggleKey = shortcut.key
+            self.refreshPermission()
+        }
+        if Thread.isMainThread {
+            apply()
+        } else {
+            DispatchQueue.main.async(execute: apply)
+        }
+    }
+
+    func refreshPermission() {
+        permission = ScreenKeyPermission.current
+        secureInputEnabled = IsSecureEventInputEnabled()
+    }
+
+    func setEnabled(_ value: Bool) {
+        enabled = value
+        ScreenKeyPreferences.setEnabled(value)
+        refreshPermission()
+    }
+
+    func openOrRequestPermission() {
+        if ScreenKeyPermission.current != .unknown {
+            ScreenKeyPermission.openSettings()
+        } else {
+            ScreenKeyPermission.request()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
+                guard let self else { return }
+                self.refreshPermission()
+                if ScreenKeyPermission.current != .granted {
+                    ScreenKeyPermission.openSettings()
+                }
+            }
+        }
+    }
+
+    func setMode(_ value: ScreenKeyDisplayMode) {
+        mode = value
+        ScreenKeyPreferences.set(value.rawValue, for: "mode")
+    }
+
+    func setVisualizer(_ value: ScreenKeyVisualizer) {
+        visualizer = value
+        ScreenKeyPreferences.set(value.rawValue, for: "visualizer")
+    }
+
+    func setFontSize(_ value: Double) {
+        fontSize = value
+        ScreenKeyPreferences.set(value, for: "fontSize")
+    }
+
+    func setMouseClicks(_ value: Bool) {
+        mouseClicks = value
+        ScreenKeyPreferences.set(value, for: "mouseClicks")
+    }
+
+    func setBezelEnabled(_ value: Bool) {
+        bezelEnabled = value
+        ScreenKeyPreferences.set(value, for: "bezelEnabled")
+    }
+
+    func setTextColor(_ color: Color) {
+        textColor = color
+        ScreenKeyPreferences.saveColor(NSColor(color), for: "textColor")
+    }
+
+    func setBezelColor(_ color: Color) {
+        bezelColor = color
+        ScreenKeyPreferences.saveColor(NSColor(color), for: "bezelColor")
+    }
+
+    func setLinger(_ value: Double) {
+        linger = value
+        ScreenKeyPreferences.set(value, for: "linger")
+    }
+
+    func setFade(_ value: Double) {
+        fade = value
+        ScreenKeyPreferences.set(value, for: "fade")
+    }
+
+    func setToggleShortcut(key: UInt32, modifiers: UInt32) {
+        toggleKey = key
+        toggleModifiers = modifiers
+        ScreenKeyPreferences.saveToggleShortcut(key: key, modifiers: modifiers)
+        shortcutMessage = "全局切换快捷键已保存；仅保留所选键位与修饰键。"
+    }
+}
+
+struct ScreenKeySettingsFormView: View {
+    @ObservedObject var store: ScreenKeySettingsStore
+
+    private var permissionSummary: (text: String, color: Color) {
+        if store.secureInputEnabled {
+            return ("安全输入期间自动暂停监听并清空浮层", .orange)
+        }
+        switch store.permission {
+        case .granted:
+            return (store.enabled ? "已授权，仅在屏幕短暂显示按键" : "已授权（当前未启用监听）", .green)
+        case .denied:
+            return ("未授权，启用并授权后才会监听", .orange)
+        case .unknown:
+            return ("尚未决定，启用并授权后才会监听", .secondary)
+        }
+    }
+
+    var body: some View {
+        Form {
+            Section {
+                Toggle(isOn: Binding(get: { store.enabled }, set: { store.setEnabled($0) })) {
+                    SettingsRowLabel(
+                        title: "启用屏幕键显示",
+                        subtitle: "在屏幕浮层短暂显示按下的组合键与点击"
+                    )
+                }
+                .toggleStyle(.switch)
+
+                HStack(spacing: 12) {
+                    let info = permissionSummary
+                    SettingsRowLabel(
+                        title: "输入监控权限",
+                        subtitle: info.text,
+                        icon: "hand.raised",
+                        iconTint: info.color
+                    )
+                    Spacer(minLength: 12)
+                    Button(store.permission == .granted ? "打开输入监控设置" : "请求 / 管理授权") {
+                        store.openOrRequestPermission()
+                    }
+                    .controlSize(.small)
+                }
+            } header: {
+                Text("开关与权限")
+            } footer: {
+                Text("按键事件与字符仅在进程内存中用于浮层绘制，停留与淡出结束后立即清除；安全输入或停用期间自动停止监听。")
+            }
+
+            Section {
+                Picker("显示哪些按键", selection: Binding(get: { store.mode }, set: { store.setMode($0) })) {
+                    ForEach(ScreenKeyDisplayMode.allCases, id: \.self) { mode in
+                        Text(mode.title).tag(mode)
+                    }
+                }
+
+                Picker("可视化样式", selection: Binding(get: { store.visualizer }, set: { store.setVisualizer($0) })) {
+                    ForEach(ScreenKeyVisualizer.allCases, id: \.self) { visualizer in
+                        Text(visualizer.title).tag(visualizer)
+                    }
+                }
+
+                Toggle("显示鼠标点击", isOn: Binding(get: { store.mouseClicks }, set: { store.setMouseClicks($0) }))
+                    .toggleStyle(.switch)
+
+                Toggle("显示浮层背景", isOn: Binding(get: { store.bezelEnabled }, set: { store.setBezelEnabled($0) }))
+                    .toggleStyle(.switch)
+            } header: {
+                Text("显示内容与样式")
+            }
+
+            Section {
+                HStack(spacing: 12) {
+                    Text("字体大小")
+                    Spacer(minLength: 12)
+                    Slider(
+                        value: Binding(get: { store.fontSize }, set: { store.setFontSize($0) }),
+                        in: 20...72
+                    )
+                    .frame(width: 210)
+                    .accessibilityLabel("浮层字体大小")
+                    Text("\(Int(store.fontSize)) pt")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                        .frame(width: 46, alignment: .trailing)
+                }
+
+                ColorPicker(
+                    "文字颜色",
+                    selection: Binding(get: { store.textColor }, set: { store.setTextColor($0) }),
+                    supportsOpacity: true
+                )
+
+                ColorPicker(
+                    "背景颜色",
+                    selection: Binding(get: { store.bezelColor }, set: { store.setBezelColor($0) }),
+                    supportsOpacity: true
+                )
+
+                HStack(spacing: 12) {
+                    Text("停留时间")
+                    Spacer(minLength: 12)
+                    Slider(
+                        value: Binding(get: { store.linger }, set: { store.setLinger($0) }),
+                        in: 0.2...3.0
+                    )
+                    .frame(width: 210)
+                    .accessibilityLabel("按键停留时间")
+                    Text(String(format: "%.1f 秒", store.linger))
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                        .frame(width: 46, alignment: .trailing)
+                }
+
+                HStack(spacing: 12) {
+                    Text("淡出时间")
+                    Spacer(minLength: 12)
+                    Slider(
+                        value: Binding(get: { store.fade }, set: { store.setFade($0) }),
+                        in: 0.1...2.0
+                    )
+                    .frame(width: 210)
+                    .accessibilityLabel("按键淡出时间")
+                    Text(String(format: "%.1f 秒", store.fade))
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                        .frame(width: 46, alignment: .trailing)
+                }
+            } header: {
+                Text("外观与动效")
+            }
+
+            Section {
+                Picker(
+                    "修饰键",
+                    selection: Binding(
+                        get: { store.toggleModifiers },
+                        set: { store.setToggleShortcut(key: store.toggleKey, modifiers: $0) }
+                    )
+                ) {
+                    ForEach(ScreenKeySettingsStore.modifierChoices, id: \.value) { choice in
+                        Text(choice.title).tag(choice.value)
+                    }
+                }
+
+                Picker(
+                    "按键",
+                    selection: Binding(
+                        get: { store.toggleKey },
+                        set: { store.setToggleShortcut(key: $0, modifiers: store.toggleModifiers) }
+                    )
+                ) {
+                    ForEach(ScreenKeyKeyLabels.shortcutKeys, id: \.0) { item in
+                        Text(item.1).tag(item.0)
+                    }
+                }
+            } header: {
+                Text("全局切换快捷键")
+            } footer: {
+                Text(store.shortcutMessage.isEmpty ? "通过下拉组合选择全局切换热键，仅保存键码与修饰键，不额外监听本地键盘输入。" : store.shortcutMessage)
+            }
+        }
+        .formStyle(.grouped)
+        .scrollContentBackground(.hidden)
+        .onAppear { store.startPermissionPolling() }
+        .onDisappear { store.stopPermissionPolling() }
     }
 }

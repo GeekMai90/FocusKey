@@ -1,353 +1,28 @@
 /**
- * [INPUT]: AppEntry 的热键、NSWorkspace 图标、SettingsShell 液态玻璃侧边栏与页面容器、SystemOptions、KeyboardOptions 与 ScreenKeySettingsView，依赖 NSOpenPanel 选择应用
- * [OUTPUT]: 基于 NSSplitViewController 的原生四分区 macOS 设置窗口（通用、快捷启动、键盘增强、按键显示）、图文成组居中的添加按钮与可增删的应用快捷键列表
- * [POS]: 协调原生液态玻璃侧边栏与四个分区视图的懒加载、刷新生命周期及窗口交接接口，不复制偏好状态
+ * [INPUT]: AppEntry 的热键、NSWorkspace 图标、SettingsShell、SystemOptionsStore、ScreenKeySettingsStore，依赖 NSOpenPanel 选择应用
+ * [OUTPUT]: 基于 NSHostingController + SwiftUI NavigationSplitView 的 macOS 26 Tahoe 液态玻璃四分区设置窗口（通用、快捷启动、键盘增强、按键显示）
+ * [POS]: 保持与 FocusKey 菜单栏/子进程 IPC 兼容，以原生浮动液态玻璃侧边栏、浮动工具栏与 Grouped Form 呈现全部既有功能，不复制偏好状态
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
 import AppKit
+import SwiftUI
 import UniformTypeIdentifiers
 
-// --- 图文共用中心线，点击与辅助功能由原生按钮统一处理 ---
-private final class AddApplicationContent: NSStackView {
-    override func hitTest(_ point: NSPoint) -> NSView? { nil }
-
-    static func install(in button: NSButton) {
-        let icon = NSImageView()
-        icon.image = NSImage(systemSymbolName: "plus", accessibilityDescription: nil)
-        icon.contentTintColor = .controlTextColor
-        let label = NSTextField(labelWithString: "添加应用")
-        label.font = .systemFont(ofSize: 13)
-        label.textColor = .controlTextColor
-        button.setAccessibilityLabel(label.stringValue)
-        label.setAccessibilityElement(false)
-        icon.setAccessibilityElement(false)
-
-        let content = AddApplicationContent(views: [icon, label])
-        content.orientation = .horizontal
-        content.alignment = .centerY
-        content.spacing = 4
-        content.translatesAutoresizingMaskIntoConstraints = false
-        button.addSubview(content)
-        NSLayoutConstraint.activate([
-            content.centerXAnchor.constraint(equalTo: button.centerXAnchor),
-            content.centerYAnchor.constraint(equalTo: button.centerYAnchor)
-        ])
-    }
-}
-
-// --- 表头和各行共用列中心，普通应用保留聚焦列的空间 ---
-private enum Columns {
-    static let width: CGFloat = SettingsLayout.contentWidth
-    static let shortcut: CGFloat = 264
-    static let focus: CGFloat = 366
-    static let enabled: CGFloat = 432
-}
-
-final class SettingsController: NSSplitViewController {
-    private var apps: [AppEntry]
-    private let parentPID: pid_t
-    private let requiresVerifiedParent: Bool
-    private var currentSection: SettingsSection = .general
-    private var lastTrusted: Bool?
-
-    private let sidebarController = SettingsSidebarViewController()
-    private let detailController = SettingsDetailViewController()
-
-    private var options: SystemOptions?
-    private var generalPage: SettingsScrollPage?
-    private var keyboard: KeyboardOptions?
-    private var keyboardPage: SettingsScrollPage?
-    private var screenKey: ScreenKeySettingsView?
-    private var screenKeyPage: SettingsScrollPage?
-
-    private let launcherPage = TopDownView()
-    private let addButton = NSButton(title: "", target: nil, action: nil)
-    private let list = SettingsSurface(frame: NSRect(x: SettingsLayout.horizontalPadding, y: SettingsLayout.topPadding, width: Columns.width, height: 0))
-    private let scroll = NSScrollView()
-    private let rows = TopDownView()
-    private var rowViews = [String: ApplicationRow]()
-    private let headerHeight: CGFloat = 38
-
-    init(apps: [AppEntry], parentPID: pid_t = 0, requiresVerifiedParent: Bool = false) {
-        self.apps = apps
-        self.parentPID = parentPID
-        self.requiresVerifiedParent = requiresVerifiedParent
-        super.init(nibName: nil, bundle: nil)
-    }
-
-    required init?(coder: NSCoder) { nil }
-
-    override func viewDidLoad() {
-        super.viewDidLoad()
-        splitView.isVertical = true
-        splitView.dividerStyle = .thin
-
-        sidebarController.onSelect = { [weak self] section in
-            self?.selectSection(section)
-        }
-
-        let sidebarItem = NSSplitViewItem(sidebarWithViewController: sidebarController)
-        sidebarItem.canCollapse = false
-        sidebarItem.canCollapseFromWindowResize = false
-        sidebarItem.allowsFullHeightLayout = true
-        sidebarItem.minimumThickness = SettingsLayout.sidebarWidth
-        sidebarItem.maximumThickness = SettingsLayout.sidebarWidth
-        sidebarItem.holdingPriority = .defaultHigh
-        sidebarItem.titlebarSeparatorStyle = .none
-
-        let detailItem = NSSplitViewItem(viewController: detailController)
-        detailItem.canCollapse = false
-        detailItem.titlebarSeparatorStyle = .none
-        if #available(macOS 26.0, *) {
-            detailItem.automaticallyAdjustsSafeAreaInsets = true
-        }
-
-        addSplitViewItem(sidebarItem)
-        addSplitViewItem(detailItem)
-
-        _ = detailController.view
-        detailController.view.heightAnchor.constraint(equalToConstant: SettingsLayout.windowHeight).isActive = true
-        preferredContentSize = NSSize(width: SettingsLayout.windowWidth, height: SettingsLayout.windowHeight)
-
-        configureLauncherPage()
-        selectSection(.general)
-    }
-
-    private func configureLauncherPage() {
-        addButton.bezelStyle = .rounded
-        addButton.frame = NSRect(x: 0, y: 0, width: 100, height: 28)
-        addButton.target = self
-        addButton.action = #selector(addApplication)
-        AddApplicationContent.install(in: addButton)
-
-        launcherPage.frame = detailController.bodyBounds
-        _ = list.text("应用", NSRect(x: 16, y: 11, width: 80, height: 18), size: 12, secondary: true)
-        for (title, center) in [("快捷键", Columns.shortcut), ("聚焦", Columns.focus), ("启用", Columns.enabled)] {
-            let field = list.text(title, NSRect(x: center - 30, y: 11, width: 60, height: 18), size: 12, secondary: true)
-            field.alignment = .center
-            if center == Columns.focus { field.toolTip = "呼出应用时自动聚焦输入框" }
-        }
-        list.divider(headerHeight - 1, inset: 16)
-        scroll.drawsBackground = false
-        scroll.scrollerStyle = .overlay
-        scroll.autohidesScrollers = true
-        scroll.documentView = rows
-        list.addSubview(scroll)
-        launcherPage.addSubview(list)
-        rebuildRows()
-        list.styleCard()
-    }
-
-    private func ensureGeneralPage() -> SettingsScrollPage {
-        if let generalPage { return generalPage }
-        let sys = SystemOptions(frame: NSRect(x: 0, y: 0, width: SettingsLayout.contentWidth, height: 400))
-        sys.parentPID = parentPID
-        sys.requiresVerifiedParent = requiresVerifiedParent
-        sys.configure()
-        let page = SettingsScrollPage(frame: detailController.bodyBounds, content: sys, contentHeight: sys.preferredHeight)
-        options = sys
-        generalPage = page
-        return page
-    }
-
-    private func ensureKeyboardPage() -> SettingsScrollPage {
-        if let keyboardPage { return keyboardPage }
-        let kb = KeyboardOptions(frame: NSRect(x: 0, y: 0, width: SettingsLayout.contentWidth, height: 296))
-        kb.configure()
-        let page = SettingsScrollPage(frame: detailController.bodyBounds, content: kb, contentHeight: kb.preferredHeight)
-        keyboard = kb
-        keyboardPage = page
-        return page
-    }
-
-    private func ensureScreenKeyPage() -> SettingsScrollPage {
-        if let screenKeyPage { return screenKeyPage }
-        let view = ScreenKeySettingsView(frame: NSRect(
-            x: 0,
-            y: 0,
-            width: SettingsLayout.contentWidth,
-            height: ScreenKeySettingsView.preferredHeight
-        ))
-        let page = SettingsScrollPage(frame: detailController.bodyBounds, content: view, contentHeight: ScreenKeySettingsView.preferredHeight)
-        screenKey = view
-        screenKeyPage = page
-        return page
-    }
-
-    func selectSection(_ section: SettingsSection) {
-        stopRecording()
-        currentSection = section
-        sidebarController.select(section)
-
-        switch section {
-        case .general:
-            let page = ensureGeneralPage()
-            detailController.display(section: .general, body: page)
-        case .launcher:
-            detailController.display(section: .launcher, body: launcherPage, accessory: addButton)
-        case .keyboard:
-            let page = ensureKeyboardPage()
-            detailController.display(section: .keyboard, body: page)
-        case .screenKey:
-            let page = ensureScreenKeyPage()
-            detailController.display(section: .screenKey, body: page)
-        }
-        refresh()
-    }
-
-    func refresh() {
-        guard isViewLoaded else { return }
-        let trusted = AXIsProcessTrusted()
-        let trustedChanged = lastTrusted != nil && lastTrusted != trusted
-        lastTrusted = trusted
-
-        switch currentSection {
-        case .general:
-            let optionsTrustedChanged = options?.refresh() ?? false
-            if trustedChanged || optionsTrustedChanged {
-                notifyKeyboardAfterAccessibilityChange()
-            }
-        case .launcher:
-            if trustedChanged {
-                notifyKeyboardAfterAccessibilityChange()
-            }
-        case .keyboard:
-            keyboard?.refresh(notify: trustedChanged)
-        case .screenKey:
-            screenKey?.refresh()
-            if trustedChanged {
-                notifyKeyboardAfterAccessibilityChange()
-            }
-        }
-    }
-
-    private func notifyKeyboardAfterAccessibilityChange() {
-        if let keyboard {
-            keyboard.refresh(notify: true)
-        } else {
-            DistributedNotificationCenter.default().postNotificationName(KeyFeature.changed, object: nil,
-                userInfo: nil, deliverImmediately: true)
-        }
-    }
-
-    func stopRecording() { apps.forEach { $0.shortcut.stop() } }
-    func cancelUpdate() { options?.cancelUpdate() }
-
-    @objc func showSettings() {
-        selectSection(.general)
-    }
-
-    func showUpdateCheck() {
-        selectSection(.general)
-        options?.checkForUpdates(presentIfAvailable: true)
-    }
-
-    @objc func showLauncher() {
-        selectSection(.launcher)
-    }
-
-    private func rebuildRows() {
-        rows.subviews.forEach { $0.removeFromSuperview() }
-        let liveIDs = Set(apps.map(\.id))
-        for id in rowViews.keys where !liveIDs.contains(id) {
-            rowViews.removeValue(forKey: id)
-            ApplicationIcon.removeCached(id)
-        }
-        let visible = 6 * ApplicationRow.height
-        let height = max(visible, CGFloat(apps.count) * ApplicationRow.height)
-        list.frame.size.height = headerHeight + visible
-        scroll.frame = NSRect(x: 0, y: headerHeight, width: list.bounds.width, height: visible)
-        scroll.hasVerticalScroller = height > visible
-        rows.frame = NSRect(x: 0, y: 0, width: list.bounds.width, height: height)
-        if apps.isEmpty {
-            let empty = NSTextField(labelWithString: "点击右上角「添加应用」设置第一个快捷键")
-            empty.textColor = .secondaryLabelColor
-            empty.alignment = .center
-            empty.frame = NSRect(x: 0, y: height / 2 - 10, width: rows.bounds.width, height: 20)
-            rows.addSubview(empty)
-        }
-        for (index, app) in apps.enumerated() {
-            let y = CGFloat(index) * ApplicationRow.height
-            if index > 0 { rows.divider(y, inset: 62) }
-            let row: ApplicationRow
-            if let existing = rowViews[app.id] {
-                existing.frame.origin.y = y
-                row = existing
-            } else {
-                let created = ApplicationRow(app: app, y: y)
-                created.onRemove = { [weak self] in self?.remove(app) }
-                created.onFocusChange = { [weak self] in
-                    guard let self else { return }
-                    AppEntry.save(self.apps)
-                }
-                created.beforeRecord = { [weak self] in self?.apps.filter { $0.id != app.id }.forEach { $0.shortcut.stop() } }
-                rowViews[app.id] = created
-                row = created
-            }
-            rows.addSubview(row)
-        }
-    }
-
-    private func remove(_ app: AppEntry) {
-        stopRecording()
-        let alert = NSAlert()
-        alert.messageText = "从启动器移除“\(app.name)”？"
-        alert.informativeText = "将清除这项快捷键和聚焦设置，应用仍保留在 Mac 上。"
-        alert.addButton(withTitle: "移除").hasDestructiveAction = true
-        alert.addButton(withTitle: "取消").keyEquivalent = "\u{1b}"
-        guard let window = view.window else { return }
-        alert.beginSheetModal(for: window) { [weak self] result in
-            guard let self, result == .alertFirstButtonReturn else { return }
-            app.switcher.cancel()
-            app.shortcut.remove()
-            self.apps.removeAll { $0.id == app.id }
-            AppEntry.save(self.apps)
-            self.rebuildRows()
-            self.showLauncher()
-        }
-    }
-
-    @objc private func addApplication() {
-        stopRecording()
-        let panel = NSOpenPanel()
-        panel.directoryURL = URL(fileURLWithPath: "/Applications")
-        panel.allowedContentTypes = [.applicationBundle]
-        panel.allowsMultipleSelection = false
-        panel.canChooseDirectories = false
-        panel.prompt = "添加"
-        guard panel.runModal() == .OK, let url = panel.url,
-              let bundleID = Bundle(url: url)?.bundleIdentifier,
-              !apps.contains(where: { $0.id == bundleID }) else { return }
-        let entry = AppEntry(bundleID: bundleID, name: FileManager.default.displayName(atPath: url.path))
-        apps.append(entry)
-        AppEntry.save(apps)
-        rebuildRows()
-        showLauncher()
-        if let row = rows.subviews.last { row.scrollToVisible(row.bounds) }
-    }
-}
-
-// --- 从系统图标预缩放到实际显示像素并缓存，避免每帧高质量重采样 ---
-private final class ApplicationIcon: NSImageView {
+// --- 从系统图标预缩放到实际显示像素并缓存，避免滚动时重复高质量重采样 ---
+private enum ApplicationIconCache {
     private static var cache = [String: NSImage]()
 
     static func removeCached(_ bundleID: String) {
         cache.removeValue(forKey: bundleID)
     }
 
-    init(bundleID: String) {
-        super.init(frame: NSRect(x: 14, y: ApplicationRow.height / 2 - 20, width: 40, height: 40))
-        image = Self.icon(for: bundleID, size: bounds.size)
-        imageScaling = .scaleProportionallyUpOrDown
-    }
-
-    private static func icon(for bundleID: String, size: NSSize) -> NSImage? {
+    static func icon(for bundleID: String, size: NSSize = NSSize(width: 34, height: 34)) -> NSImage? {
         if let cached = cache[bundleID] { return cached }
         let workspace = NSWorkspace.shared
         guard let url = workspace.urlForApplication(withBundleIdentifier: bundleID) else { return nil }
         let source = workspace.icon(forFile: url.path)
         let scale = NSScreen.main?.backingScaleFactor ?? 2
-        let px = max(Int(ceil(size.width * scale)), 80)
+        let px = max(Int(ceil(size.width * scale)), 68)
         let target = NSRect(x: 0, y: 0, width: px, height: px)
         var proposed = target
         let rendered: NSImage
@@ -368,107 +43,579 @@ private final class ApplicationIcon: NSImageView {
         cache[bundleID] = rendered
         return rendered
     }
-
-    required init?(coder: NSCoder) { nil }
 }
 
-private final class ApplicationRow: TopDownView {
-    static let height: CGFloat = 68
+// --- 桥接单个 AppEntry 的实时录制、冲突提示、启用与聚焦状态 ---
+final class AppRowModel: ObservableObject, Identifiable {
     let app: AppEntry
-    var beforeRecord: (() -> Void)?
-    var onRemove: (() -> Void)?
-    var onFocusChange: (() -> Void)?
-    private let focus = NSSwitch()
-    private let caps = ShortcutCaps(frame: NSRect(x: Columns.shortcut - 66, y: 0, width: 132, height: 34))
-    private let toggle = NSSwitch()
-    private let nameField = NSTextField(labelWithString: "")
-    private let warning = NSTextField(labelWithString: "")
+    var id: String { app.id }
 
-    init(app: AppEntry, y: CGFloat) {
+    @Published var label: String = ""
+    @Published var recording: Bool = false
+    @Published var error: String = ""
+    @Published var enabled: Bool = false
+    @Published var focusEnabled: Bool = false
+
+    var supportsFocus: Bool { app.switcher.focusProfile != nil }
+
+    init(app: AppEntry) {
         self.app = app
-        super.init(frame: NSRect(x: 0, y: y, width: Columns.width, height: Self.height))
-        addSubview(ApplicationIcon(bundleID: app.id))
-        nameField.stringValue = app.name
-        nameField.lineBreakMode = .byTruncatingTail
-        nameField.toolTip = app.name
-        nameField.font = .systemFont(ofSize: 14, weight: .medium)
-        nameField.frame = NSRect(x: 62, y: bounds.midY - 10, width: caps.frame.minX - 70, height: 20)
-        addSubview(nameField)
-        if app.switcher.focusProfile != nil {
-            focus.state = app.switcher.focusEnabled ? .on : .off
-            focus.toolTip = "呼出时自动聚焦主聊天框，需要在设置中授权辅助功能"
-            focus.setAccessibilityLabel(app.name + " 自动聚焦输入框")
-            installSwitch(focus, at: Columns.focus, action: #selector(changeFocus))
+        self.focusEnabled = app.switcher.focusEnabled
+        syncFromShortcut()
+        app.shortcut.changed = { [weak self] in
+            self?.syncFromShortcut()
         }
-        warning.frame = NSRect(x: caps.frame.minX, y: bounds.midY + 7, width: caps.frame.width, height: 17)
-        warning.alignment = .center
-        warning.font = .systemFont(ofSize: 11)
-        warning.textColor = .systemOrange
-        warning.lineBreakMode = .byTruncatingTail
-        addSubview(warning)
-        caps.isBordered = false
-        caps.target = self
-        caps.action = #selector(record)
-        caps.toolTip = "点击录制快捷键，按 Esc 取消"
-        addSubview(caps)
-        toggle.setAccessibilityLabel("启用" + app.name)
-        installSwitch(toggle, at: Columns.enabled, action: #selector(enable))
-        menu = NSMenu()
-        menu?.addItem(withTitle: "试用呼出", action: #selector(tryApp), keyEquivalent: "").target = self
-        menu?.addItem(.separator())
-        menu?.addItem(withTitle: "从启动器移除…", action: #selector(removeApp), keyEquivalent: "").target = self
-        menu?.autoenablesItems = false
-        let more = NSButton(image: NSImage(systemSymbolName: "ellipsis", accessibilityDescription: "更多操作")!,
-                            target: self, action: #selector(showMenu(_:)))
-        more.frame = NSRect(x: bounds.width - 40, y: bounds.midY - 14, width: 28, height: 28)
-        more.isBordered = false
-        more.contentTintColor = .secondaryLabelColor
-        more.setAccessibilityLabel(app.name + " 更多操作")
-        more.toolTip = "试用呼出或移除应用"
-        addSubview(more)
-        app.shortcut.changed = { [weak self] in self?.refresh() }
-        refresh()
-    }
-    required init?(coder: NSCoder) { nil }
-
-    private func installSwitch(_ control: NSSwitch, at center: CGFloat, action: Selector) {
-        control.controlSize = .small
-        control.sizeToFit()
-        control.setFrameOrigin(NSPoint(x: center - control.frame.width / 2, y: bounds.midY - control.frame.height / 2))
-        control.target = self
-        control.action = action
-        addSubview(control)
     }
 
-    private func refresh() {
-        let shortcut = app.shortcut
-        toggle.state = shortcut.enabled ? .on : .off
-        toggle.isEnabled = !shortcut.label.isEmpty
-        menu?.items.first?.isEnabled = shortcut.enabled || shortcut.label.isEmpty
-        caps.frame.origin.y = bounds.midY - caps.frame.height / 2 - (shortcut.error.isEmpty ? 0 : 10)
-        nameField.textColor = shortcut.enabled || shortcut.label.isEmpty ? .labelColor : .secondaryLabelColor
-        warning.stringValue = shortcut.error
-        warning.toolTip = shortcut.error
-        caps.title = shortcut.recording ? "按下组合键…" : (shortcut.label.isEmpty ? "录制快捷键" : shortcut.label)
-        caps.setAccessibilityLabel(app.name + " 快捷键 " + caps.title)
-        caps.toolTip = shortcut.label.isEmpty ? "点击录制快捷键，按 Esc 取消" : shortcut.label + " · 点击重新录制"
-        caps.needsDisplay = true
+    func syncFromShortcut() {
+        let apply = { [weak self] in
+            guard let self else { return }
+            self.label = self.app.shortcut.label
+            self.recording = self.app.shortcut.recording
+            self.error = self.app.shortcut.error
+            self.enabled = self.app.shortcut.enabled
+            self.focusEnabled = self.app.switcher.focusEnabled
+        }
+        if Thread.isMainThread {
+            apply()
+        } else {
+            DispatchQueue.main.async(execute: apply)
+        }
     }
-    @objc private func showMenu(_ sender: NSButton) {
-        menu?.popUp(positioning: nil, at: NSPoint(x: sender.frame.minX, y: sender.frame.maxY), in: self)
+
+    func setEnabled(_ value: Bool) {
+        app.shortcut.setEnabled(value)
+        if !app.shortcut.enabled {
+            app.switcher.cancel()
+        }
+        syncFromShortcut()
     }
-    @objc private func removeApp() { onRemove?() }
-    @objc private func changeFocus() {
-        app.switcher.focusEnabled = focus.state == .on
-        onFocusChange?()
+
+    func setFocusEnabled(_ value: Bool, onSave: () -> Void) {
+        app.switcher.focusEnabled = value
+        focusEnabled = value
+        onSave()
     }
-    @objc private func record() { beforeRecord?(); app.shortcut.record() }
-    @objc private func enable() {
-        app.shortcut.setEnabled(toggle.state == .on)
-        if !app.shortcut.enabled { app.switcher.cancel() }
+
+    func tryLaunch() {
+        app.shortcut.stop()
+        app.switcher.toggle()
+    }
+}
+
+// --- 统一协调四分区导航、应用清单与各子模块生命周期 ---
+final class SettingsAppStore: ObservableObject {
+    @Published var selection: SettingsSection = .general
+    @Published var rows: [AppRowModel]
+
+    let system: SystemOptionsStore
+    let screenKey: ScreenKeySettingsStore
+
+    weak var hostWindow: NSWindow? {
+        didSet { system.hostWindow = hostWindow }
+    }
+
+    private var apps: [AppEntry]
+
+    init(apps: [AppEntry], parentPID: pid_t, requiresVerifiedParent: Bool) {
+        self.apps = apps
+        self.rows = apps.map(AppRowModel.init(app:))
+        self.system = SystemOptionsStore(parentPID: parentPID, requiresVerifiedParent: requiresVerifiedParent)
+        self.screenKey = ScreenKeySettingsStore()
+    }
+
+    func select(_ section: SettingsSection) {
+        stopRecording()
+        if selection != section {
+            selection = section
+        }
         refresh()
     }
-    @objc private func tryApp() { app.shortcut.stop(); app.switcher.toggle() }
+
+    func refresh() {
+        _ = system.refresh(notifyKeyboard: false)
+        if selection == .screenKey {
+            screenKey.refresh()
+        }
+    }
+
+    func stopRecording(except bundleID: String? = nil) {
+        for app in apps where app.id != bundleID {
+            app.shortcut.stop()
+        }
+    }
+
+    func cancelUpdate() {
+        system.cancelUpdate()
+    }
+
+    func showUpdateCheck() {
+        select(.general)
+        system.checkForUpdates(presentIfAvailable: true)
+    }
+
+    func saveApps() {
+        AppEntry.save(apps)
+    }
+
+    func addApplication() {
+        stopRecording()
+        let panel = NSOpenPanel()
+        panel.directoryURL = URL(fileURLWithPath: "/Applications")
+        panel.allowedContentTypes = [.applicationBundle]
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        panel.prompt = "添加"
+        guard panel.runModal() == .OK, let url = panel.url,
+              let bundleID = Bundle(url: url)?.bundleIdentifier,
+              !apps.contains(where: { $0.id == bundleID }) else { return }
+        let entry = AppEntry(bundleID: bundleID, name: FileManager.default.displayName(atPath: url.path))
+        apps.append(entry)
+        AppEntry.save(apps)
+        rows.append(AppRowModel(app: entry))
+        selection = .launcher
+    }
+
+    func confirmRemove(_ row: AppRowModel) {
+        stopRecording()
+        let app = row.app
+        let alert = NSAlert()
+        alert.messageText = "从启动器移除“\(app.name)”？"
+        alert.informativeText = "将清除这项快捷键和聚焦设置，应用仍保留在 Mac 上。"
+        alert.addButton(withTitle: "移除").hasDestructiveAction = true
+        alert.addButton(withTitle: "取消").keyEquivalent = "\u{1b}"
+        let handleResult: (NSApplication.ModalResponse) -> Void = { [weak self] result in
+            guard let self, result == .alertFirstButtonReturn else { return }
+            app.switcher.cancel()
+            app.shortcut.remove()
+            self.apps.removeAll { $0.id == app.id }
+            self.rows.removeAll { $0.id == app.id }
+            ApplicationIconCache.removeCached(app.id)
+            AppEntry.save(self.apps)
+        }
+        if let window = hostWindow {
+            alert.beginSheetModal(for: window, completionHandler: handleResult)
+        } else {
+            handleResult(alert.runModal())
+        }
+    }
+}
+
+// --- 供 FocusKey.swift 持有和调用的宿主控制器 ---
+final class SettingsController: NSHostingController<SettingsRootView> {
+    private let store: SettingsAppStore
+
+    init(apps: [AppEntry], parentPID: pid_t = 0, requiresVerifiedParent: Bool = false) {
+        let appStore = SettingsAppStore(apps: apps, parentPID: parentPID, requiresVerifiedParent: requiresVerifiedParent)
+        self.store = appStore
+        super.init(rootView: SettingsRootView(store: appStore))
+        sizingOptions = []
+    }
+
+    @MainActor @preconcurrency required dynamic init?(coder: NSCoder) { nil }
+
+    func attachWindow(_ window: NSWindow) {
+        store.hostWindow = window
+    }
+
+    func refresh() {
+        store.refresh()
+    }
+
+    func stopRecording() {
+        store.stopRecording()
+    }
+
+    func cancelUpdate() {
+        store.cancelUpdate()
+    }
+
+    @objc func showSettings() {
+        store.select(.general)
+    }
+
+    func showUpdateCheck() {
+        store.showUpdateCheck()
+    }
+
+    @objc func showLauncher() {
+        store.select(.launcher)
+    }
+}
+
+// MARK: - 主导航视图（macOS 26 Tahoe Floating Inset Sidebar + Floating Toolbar + Grouped Form）
+
+struct SettingsRootView: View {
+    @ObservedObject var store: SettingsAppStore
+    @State private var searchText = ""
+
+    private var filteredSections: [SettingsSection] {
+        SettingsSection.allCases.filter { $0.matches(searchText) }
+    }
+
+    private var selectionBinding: Binding<SettingsSection?> {
+        Binding(
+            get: { store.selection },
+            set: { newValue in
+                if let section = newValue {
+                    store.select(section)
+                }
+            }
+        )
+    }
+
+    var body: some View {
+        NavigationSplitView(columnVisibility: .constant(.all)) {
+            List(selection: selectionBinding) {
+                SidebarAppIdentityRow()
+                    .listRowSeparator(.hidden)
+                    .padding(.bottom, 6)
+
+                ForEach(filteredSections) { section in
+                    HStack(spacing: 9) {
+                        SettingsSidebarIcon(symbolName: section.symbolName, tint: section.badgeColor)
+                        Text(section.title)
+                            .font(.body)
+                            .lineLimit(1)
+                    }
+                    .padding(.vertical, 2)
+                    .tag(section)
+                }
+            }
+            .listStyle(.sidebar)
+            .navigationSplitViewColumnWidth(min: 216, ideal: 224, max: 256)
+            .searchable(text: $searchText, placement: .sidebar, prompt: "搜索")
+            .toolbar(removing: .sidebarToggle)
+            .onChange(of: searchText) { _, _ in
+                if let first = filteredSections.first, !filteredSections.contains(store.selection) {
+                    store.select(first)
+                }
+            }
+        } detail: {
+            detailContent
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .navigationTitle(store.selection.title)
+                .toolbar {
+                    ToolbarItemGroup(placement: .primaryAction) {
+                        toolbarActions
+                    }
+                }
+        }
+        .navigationSplitViewStyle(.balanced)
+    }
+
+    @ViewBuilder
+    private var detailContent: some View {
+        switch store.selection {
+        case .general:
+            GeneralSettingsPage(store: store.system)
+        case .launcher:
+            LauncherSettingsPage(store: store)
+        case .keyboard:
+            KeyboardSettingsPage(store: store.system)
+        case .screenKey:
+            ScreenKeySettingsFormView(store: store.screenKey)
+        }
+    }
+
+    @ViewBuilder
+    private var toolbarActions: some View {
+        switch store.selection {
+        case .launcher:
+            Button {
+                store.addApplication()
+            } label: {
+                Label("添加应用", systemImage: "plus")
+                    .labelStyle(.titleAndIcon)
+            }
+            .help("添加应用到快捷启动器")
+
+        case .general:
+            if store.system.isUpdateAvailable {
+                Button {
+                    store.system.performUpdateAction()
+                } label: {
+                    Label("查看更新", systemImage: "arrow.down.circle")
+                        .labelStyle(.titleAndIcon)
+                }
+                .help("查看可用的新版本")
+            }
+            Button {
+                store.refresh()
+            } label: {
+                Label("刷新状态", systemImage: "arrow.clockwise")
+            }
+            .help("刷新权限、登录项与更新状态")
+
+        case .keyboard:
+            Button {
+                store.system.retryKeyboardRefresh()
+            } label: {
+                Label("刷新状态", systemImage: "arrow.clockwise")
+            }
+            .help("向菜单栏进程重新同步键盘增强状态")
+
+        case .screenKey:
+            Button {
+                store.screenKey.refresh()
+            } label: {
+                Label("刷新权限", systemImage: "arrow.clockwise")
+            }
+            .help("刷新输入监控授权与偏好状态")
+        }
+    }
+}
+
+private struct SidebarAppIdentityRow: View {
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(nsImage: NSApp.applicationIconImage)
+                .resizable()
+                .interpolation(.high)
+                .frame(width: 32, height: 32)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(verbatim: "FocusKey")
+                    .font(.headline)
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                Text(verbatim: "版本 \(AppVersion.current)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.vertical, 2)
+        .accessibilityElement(children: .combine)
+    }
+}
+
+// MARK: - 快捷启动页（原生 Grouped Form + Inset List + 原生键帽录制器）
+
+struct LauncherSettingsPage: View {
+    @ObservedObject var store: SettingsAppStore
+
+    var body: some View {
+        Form {
+            Section {
+                if store.rows.isEmpty {
+                    VStack(spacing: 10) {
+                        Image(systemName: "square.grid.2x2")
+                            .font(.system(size: 26))
+                            .foregroundStyle(.secondary)
+                        Text("尚未配置快捷启动应用")
+                            .font(.headline)
+                        Text("点击右上角「添加应用」为常用软件绑定全局快捷键")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Button {
+                            store.addApplication()
+                        } label: {
+                            Label("添加应用", systemImage: "plus")
+                        }
+                        .adaptiveGlassButton(prominent: true)
+                        .padding(.top, 2)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 28)
+                } else {
+                    ForEach(store.rows) { row in
+                        LauncherAppRowView(
+                            row: row,
+                            beforeRecord: { store.stopRecording(except: row.id) },
+                            onSaveFocus: { store.saveApps() },
+                            onRemove: { store.confirmRemove(row) }
+                        )
+                    }
+                }
+            } header: {
+                HStack {
+                    Text("已配置应用")
+                    Spacer()
+                    if !store.rows.isEmpty {
+                        Text("\(store.rows.count) 项")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            } footer: {
+                Text("点击快捷键胶囊录制全局组合键，按 Esc 取消录制。ChatGPT、豆包与微信可单独开启呼出后自动聚焦输入框。")
+            }
+        }
+        .formStyle(.grouped)
+        .scrollContentBackground(.hidden)
+    }
+}
+
+private struct LauncherAppRowView: View {
+    @ObservedObject var row: AppRowModel
+    let beforeRecord: () -> Void
+    let onSaveFocus: () -> Void
+    let onRemove: () -> Void
+
+    private var titleDimmed: Bool {
+        !row.enabled && !row.label.isEmpty
+    }
+
+    var body: some View {
+        HStack(spacing: 12) {
+            if let icon = ApplicationIconCache.icon(for: row.app.id) {
+                Image(nsImage: icon)
+                    .resizable()
+                    .interpolation(.high)
+                    .frame(width: 32, height: 32)
+                    .accessibilityHidden(true)
+            } else {
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(Color.secondary.opacity(0.15))
+                    .frame(width: 32, height: 32)
+                    .overlay(
+                        Image(systemName: "app")
+                            .foregroundStyle(.secondary)
+                    )
+                    .accessibilityHidden(true)
+            }
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(row.app.name)
+                    .font(.body.weight(.medium))
+                    .foregroundStyle(titleDimmed ? .secondary : .primary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .help(row.app.name)
+                if !row.error.isEmpty {
+                    Text(row.error)
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .help(row.error)
+                } else if row.supportsFocus {
+                    Text(row.focusEnabled ? "呼出时自动聚焦输入框" : "支持输入框自动聚焦")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+            .frame(minWidth: 100, alignment: .leading)
+
+            Spacer(minLength: 8)
+
+            ShortcutCapsRepresentable(
+                appName: row.app.name,
+                title: row.recording ? "按下组合键…" : (row.label.isEmpty ? "录制快捷键" : row.label),
+                tooltip: row.label.isEmpty ? "点击录制快捷键，按 Esc 取消" : row.label + " · 点击重新录制",
+                onClick: {
+                    beforeRecord()
+                    row.app.shortcut.record()
+                }
+            )
+            .frame(width: 126, height: 32)
+
+            Group {
+                if row.supportsFocus {
+                    HStack(spacing: 5) {
+                        Text("聚焦")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                        Toggle(
+                            "",
+                            isOn: Binding(
+                                get: { row.focusEnabled },
+                                set: { row.setFocusEnabled($0, onSave: onSaveFocus) }
+                            )
+                        )
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+                        .accessibilityLabel(row.app.name + " 自动聚焦输入框")
+                    }
+                    .help("呼出时自动聚焦主聊天框，需要在通用中授权辅助功能")
+                } else {
+                    Color.clear
+                        .frame(height: 1)
+                        .accessibilityHidden(true)
+                }
+            }
+            .frame(width: 80, alignment: .trailing)
+
+            Toggle(
+                "",
+                isOn: Binding(
+                    get: { row.enabled },
+                    set: { row.setEnabled($0) }
+                )
+            )
+            .labelsHidden()
+            .toggleStyle(.switch)
+            .controlSize(.small)
+            .disabled(row.label.isEmpty)
+            .accessibilityLabel("启用" + row.app.name)
+            .help(row.label.isEmpty ? "请先录制快捷键" : "启用或暂停该应用快捷键")
+
+            Menu {
+                Button("试用呼出") {
+                    row.tryLaunch()
+                }
+                .disabled(!(row.enabled || row.label.isEmpty))
+                Divider()
+                Button("从启动器移除…", role: .destructive) {
+                    onRemove()
+                }
+            } label: {
+                Image(systemName: "ellipsis.circle")
+                    .font(.system(size: 15))
+                    .foregroundStyle(.secondary)
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .accessibilityLabel(row.app.name + " 更多操作")
+            .help("试用呼出或移除应用")
+        }
+        .padding(.vertical, 3)
+    }
+}
+
+// --- 复用既有 Hyper/Meh 键帽绘制与录制点击交互 ---
+private struct ShortcutCapsRepresentable: NSViewRepresentable {
+    let appName: String
+    let title: String
+    let tooltip: String
+    let onClick: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onClick: onClick)
+    }
+
+    func makeNSView(context: Context) -> ShortcutCaps {
+        let button = ShortcutCaps(frame: NSRect(x: 0, y: 0, width: 126, height: 32))
+        button.isBordered = false
+        button.target = context.coordinator
+        button.action = #selector(Coordinator.clicked)
+        return button
+    }
+
+    func updateNSView(_ button: ShortcutCaps, context: Context) {
+        context.coordinator.onClick = onClick
+        if button.title != title {
+            button.title = title
+            button.needsDisplay = true
+        }
+        button.toolTip = tooltip
+        button.setAccessibilityLabel(appName + " 快捷键 " + title)
+    }
+
+    final class Coordinator: NSObject {
+        var onClick: () -> Void
+        init(onClick: @escaping () -> Void) { self.onClick = onClick }
+        @objc func clicked() { onClick() }
+    }
 }
 
 private final class ShortcutCaps: NSButton {
@@ -480,17 +627,17 @@ private final class ShortcutCaps: NSButton {
         else if title.hasPrefix("⌃⌥⇧⌘") { parts = ["Hyper", String(title.dropFirst(4))] }
         else if title.hasPrefix("⌃⌥⇧") { parts = ["Meh", String(title.dropFirst(3))] }
         else { parts = title.map(String.init) }
-        let widths: [CGFloat] = parts.map { prompt ? 128 : ($0 == "Hyper" ? 56 : ($0 == "Meh" ? 44 : 23)) }
+        let widths: [CGFloat] = parts.map { prompt ? 120 : ($0 == "Hyper" ? 54 : ($0 == "Meh" ? 42 : 22)) }
         var x = round((bounds.width - widths.reduce(0, +) - CGFloat(parts.count - 1) * 3) / 2)
         let ink = recording ? NSColor.controlAccentColor : NSColor.labelColor
-        let font = NSFont.systemFont(ofSize: prompt ? 12 : 14, weight: .medium)
-        let fill = ink.withAlphaComponent(isHighlighted || recording ? 0.12 : 0.055)
-        let stroke = ink.withAlphaComponent(0.12)
+        let font = NSFont.systemFont(ofSize: prompt ? 12 : 13, weight: .medium)
+        let fill = ink.withAlphaComponent(isHighlighted || recording ? 0.14 : 0.065)
+        let stroke = ink.withAlphaComponent(0.14)
         let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: ink]
         for (part, width) in zip(parts, widths) {
-            let rect = NSRect(x: x, y: 4, width: width, height: 25)
+            let rect = NSRect(x: x, y: 3, width: width, height: 25)
             x += width + 3
-            let path = NSBezierPath(roundedRect: rect.insetBy(dx: 0.5, dy: 0.5), xRadius: 6, yRadius: 6)
+            let path = NSBezierPath(roundedRect: rect.insetBy(dx: 0.5, dy: 0.5), xRadius: 7, yRadius: 7)
             fill.setFill()
             path.fill()
             stroke.setStroke()
