@@ -22,7 +22,6 @@ enum CapsMapping {
         if current.contains(mapping) { return owned }
         guard current.isEmpty else { return false }
         owned = true
-        UserDefaults.standard.synchronize()
         if write([mapping]), read()?.contains(mapping) == true { return true }
         restore()
         return false

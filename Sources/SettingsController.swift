@@ -20,13 +20,15 @@ class TopDownView: NSView {
 // --- 卡片描边固定在内容之上，不参与鼠标命中和滚动 ---
 private final class CardOutline: NSView {
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
-    override func draw(_ dirtyRect: NSRect) {
-        let width = 1 / (window?.backingScaleFactor ?? 2)
-        let rect = bounds.insetBy(dx: width / 2, dy: width / 2)
-        let path = NSBezierPath(roundedRect: rect, xRadius: 12, yRadius: 12)
-        path.lineWidth = width
-        NSColor.separatorColor.setStroke()
-        path.stroke()
+    override var wantsUpdateLayer: Bool { true }
+    override func updateLayer() {
+        layer?.cornerRadius = 12
+        layer?.borderWidth = 1 / (window?.backingScaleFactor ?? 2)
+        layer?.borderColor = NSColor.separatorColor.cgColor
+    }
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        needsDisplay = true
     }
 }
 
@@ -67,8 +69,9 @@ private enum Columns {
 
 final class SettingsController: NSViewController {
     private var apps: [AppEntry]
-    private let options = SystemOptions(frame: NSRect(x: 20, y: 54, width: Columns.width, height: 92))
-    private let keyboard = KeyboardOptions(frame: NSRect(x: 20, y: 168, width: Columns.width, height: 328))
+    private var options: SystemOptions?
+    private var keyboard: KeyboardOptions?
+    private var rowViews = [String: ApplicationRow]()
     private let launcherHeader = TopDownView(frame: NSRect(x: 20, y: 3, width: Columns.width, height: 48))
     private let settingsHeader = TopDownView(frame: NSRect(x: 20, y: 3, width: Columns.width, height: 48))
     private let list = SettingsSurface(frame: NSRect(x: 20, y: 54, width: Columns.width, height: 0))
@@ -136,10 +139,6 @@ final class SettingsController: NSViewController {
         scroll.documentView = rows
         list.addSubview(scroll)
         root.addSubview(list)
-        options.configure()
-        root.addSubview(options)
-        keyboard.configure()
-        root.addSubview(keyboard)
         view = root
         rebuildRows()
         list.styleCard()
@@ -148,11 +147,22 @@ final class SettingsController: NSViewController {
         showLauncher()
     }
 
+    private func ensureSettingsViews() {
+        guard options == nil else { return }
+        let sys = SystemOptions(frame: NSRect(x: 20, y: 54, width: Columns.width, height: 92))
+        sys.configure()
+        root.addSubview(sys)
+        let kb = KeyboardOptions(frame: NSRect(x: 20, y: 168, width: Columns.width, height: 328))
+        kb.configure()
+        root.addSubview(kb)
+        options = sys
+        keyboard = kb
+    }
+
     func refresh() {
-        if isViewLoaded && !options.isHidden {
-            options.refresh()
-            keyboard.refresh()
-        }
+        guard isViewLoaded, let options, !options.isHidden else { return }
+        let trustedChanged = options.refresh()
+        keyboard?.refresh(notify: trustedChanged)
     }
 
     func stopRecording() { apps.forEach { $0.shortcut.stop() } }
@@ -166,15 +176,21 @@ final class SettingsController: NSViewController {
     @objc func showLauncher() { showPage(settings: false) }
 
     private func showPage(settings: Bool) {
+        if settings { ensureSettingsViews() }
         launcherHeader.isHidden = settings
         list.isHidden = settings
         settingsHeader.isHidden = !settings
-        options.isHidden = !settings
-        keyboard.isHidden = !settings
+        options?.isHidden = !settings
+        keyboard?.isHidden = !settings
     }
 
     private func rebuildRows() {
         rows.subviews.forEach { $0.removeFromSuperview() }
+        let liveIDs = Set(apps.map(\.id))
+        for id in rowViews.keys where !liveIDs.contains(id) {
+            rowViews.removeValue(forKey: id)
+            ApplicationIcon.removeCached(id)
+        }
         let visible = 6 * ApplicationRow.height
         let height = max(visible, CGFloat(apps.count) * ApplicationRow.height)
         list.frame.size.height = headerHeight + visible
@@ -191,13 +207,21 @@ final class SettingsController: NSViewController {
         for (index, app) in apps.enumerated() {
             let y = CGFloat(index) * ApplicationRow.height
             if index > 0 { rows.divider(y, inset: 62) }
-            let row = ApplicationRow(app: app, y: y)
-            row.onRemove = { [weak self] in self?.remove(app) }
-            row.onFocusChange = { [weak self] in
-                guard let self else { return }
-                AppEntry.save(self.apps)
+            let row: ApplicationRow
+            if let existing = rowViews[app.id] {
+                existing.frame.origin.y = y
+                row = existing
+            } else {
+                let created = ApplicationRow(app: app, y: y)
+                created.onRemove = { [weak self] in self?.remove(app) }
+                created.onFocusChange = { [weak self] in
+                    guard let self else { return }
+                    AppEntry.save(self.apps)
+                }
+                created.beforeRecord = { [weak self] in self?.apps.filter { $0.id != app.id }.forEach { $0.shortcut.stop() } }
+                rowViews[app.id] = created
+                row = created
             }
-            row.beforeRecord = { [weak self] in self?.apps.filter { $0.id != app.id }.forEach { $0.shortcut.stop() } }
             rows.addSubview(row)
         }
     }
@@ -241,30 +265,49 @@ final class SettingsController: NSViewController {
     }
 }
 
-// --- 从系统图标选取高清版本，按屏幕实际像素缩小绘制 ---
+// --- 从系统图标预缩放到实际显示像素并缓存，避免每帧高质量重采样 ---
 private final class ApplicationIcon: NSImageView {
+    private static var cache = [String: NSImage]()
+
+    static func removeCached(_ bundleID: String) {
+        cache.removeValue(forKey: bundleID)
+    }
+
     init(bundleID: String) {
         super.init(frame: NSRect(x: 14, y: ApplicationRow.height / 2 - 20, width: 40, height: 40))
-        let workspace = NSWorkspace.shared
-        guard let url = workspace.urlForApplication(withBundleIdentifier: bundleID) else { return }
-        let source = workspace.icon(forFile: url.path)
-        var target = NSRect(x: 0, y: 0, width: 256, height: 256)
-        if let pixels = source.cgImage(forProposedRect: &target, context: nil, hints: nil) {
-            image = NSImage(cgImage: pixels, size: bounds.size)
-        } else {
-            image = source
-        }
+        image = Self.icon(for: bundleID, size: bounds.size)
         imageScaling = .scaleProportionallyUpOrDown
     }
 
-    required init?(coder: NSCoder) { nil }
-
-    override func draw(_ dirtyRect: NSRect) {
-        NSGraphicsContext.saveGraphicsState()
-        NSGraphicsContext.current?.imageInterpolation = .high
-        super.draw(dirtyRect)
-        NSGraphicsContext.restoreGraphicsState()
+    private static func icon(for bundleID: String, size: NSSize) -> NSImage? {
+        if let cached = cache[bundleID] { return cached }
+        let workspace = NSWorkspace.shared
+        guard let url = workspace.urlForApplication(withBundleIdentifier: bundleID) else { return nil }
+        let source = workspace.icon(forFile: url.path)
+        let scale = NSScreen.main?.backingScaleFactor ?? 2
+        let px = max(Int(ceil(size.width * scale)), 80)
+        let target = NSRect(x: 0, y: 0, width: px, height: px)
+        var proposed = target
+        let rendered: NSImage
+        if let pixels = source.cgImage(forProposedRect: &proposed, context: nil, hints: nil),
+           let ctx = CGContext(data: nil, width: px, height: px, bitsPerComponent: 8, bytesPerRow: 0,
+                               space: CGColorSpaceCreateDeviceRGB(),
+                               bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue) {
+            ctx.interpolationQuality = .high
+            ctx.draw(pixels, in: target)
+            if let scaled = ctx.makeImage() {
+                rendered = NSImage(cgImage: scaled, size: size)
+            } else {
+                rendered = NSImage(cgImage: pixels, size: size)
+            }
+        } else {
+            rendered = source
+        }
+        cache[bundleID] = rendered
+        return rendered
     }
+
+    required init?(coder: NSCoder) { nil }
 }
 
 private final class ApplicationRow: TopDownView {
@@ -377,19 +420,23 @@ private final class ShortcutCaps: NSButton {
         else { parts = title.map(String.init) }
         let widths: [CGFloat] = parts.map { prompt ? 128 : ($0 == "Hyper" ? 56 : ($0 == "Meh" ? 44 : 23)) }
         var x = round((bounds.width - widths.reduce(0,+) - CGFloat(parts.count - 1)*3) / 2)
+        let ink = recording ? NSColor.controlAccentColor : NSColor.labelColor
+        let font = NSFont.systemFont(ofSize: prompt ? 12 : 14, weight: .medium)
+        let fill = ink.withAlphaComponent(isHighlighted || recording ? 0.12 : 0.055)
+        let stroke = ink.withAlphaComponent(0.12)
+        let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: ink]
         for (part, width) in zip(parts, widths) {
-            let rect = NSRect(x: x, y:4, width:width, height:25)
+            let rect = NSRect(x: x, y: 4, width: width, height: 25)
             x += width + 3
-            let path = NSBezierPath(roundedRect:rect.insetBy(dx:0.5,dy:0.5),xRadius:6,yRadius:6)
-            let ink = recording ? NSColor.controlAccentColor : NSColor.labelColor
-            ink.withAlphaComponent(isHighlighted || recording ? 0.12 : 0.055).setFill()
+            let path = NSBezierPath(roundedRect: rect.insetBy(dx: 0.5, dy: 0.5), xRadius: 6, yRadius: 6)
+            fill.setFill()
             path.fill()
-            ink.withAlphaComponent(0.12).setStroke()
+            stroke.setStroke()
             path.lineWidth = 0.6
             path.stroke()
-            let text = NSAttributedString(string:part,attributes:[
-                .font:NSFont.systemFont(ofSize:prompt ? 12 : 14,weight:.medium),.foregroundColor:ink])
-            text.draw(at:NSPoint(x:rect.midX-text.size().width/2,y:rect.midY-text.size().height/2))
+            let text = NSAttributedString(string: part, attributes: attrs)
+            let size = text.size()
+            text.draw(at: NSPoint(x: rect.midX - size.width / 2, y: rect.midY - size.height / 2))
         }
     }
 }

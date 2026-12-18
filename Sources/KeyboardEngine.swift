@@ -1,7 +1,7 @@
 /**
  * [INPUT]: 四项可选键盘增强、系统 HID 映射和键盘事件
  * [OUTPUT]: 默认屏蔽三组诊断快捷键，按需处理 Hyper、Meh、单击 Esc 和导航
- * [POS]: 仅菜单栏进程持有事件过滤器，按物理键配对释放，不读取字符或保存按键历史
+ * [POS]: 菜单栏进程在主线程即时清理停用的按键状态，串行队列按请求顺序安装或撤回映射，不读取字符或保存按键历史
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
 import AppKit
@@ -16,17 +16,30 @@ enum KeyFeature: String, CaseIterable {
 }
 
 final class KeyboardEngine: NSObject {
+    private struct FeatureMask: OptionSet {
+        let rawValue: UInt8
+        static let hyper = FeatureMask(rawValue: 1 << 0)
+        static let escape = FeatureMask(rawValue: 1 << 1)
+        static let meh = FeatureMask(rawValue: 1 << 2)
+        static let navigation = FeatureMask(rawValue: 1 << 3)
+    }
+
     private var tap: CFMachPort?
     private var source: CFRunLoopSource?
+    private var activeMask: CGEventMask = 0
     private var termination: DispatchSourceSignal?
-    private var features = Set<KeyFeature>()
+    private let capsQueue = DispatchQueue(label: "com.geekmai.focuskey.caps", qos: .utility)
+    private var reloadGeneration: UInt64 = 0
+    private var mappingPending = false
+    private var terminated = false
+    private var features: FeatureMask = []
     private var capsDown: CGEventTimestamp?
     private var alone = false
     private var optionDown = false
     private enum Route { case block, arrow(Int, Bool), modified(CGEventFlags) }
     private var routes = [Int: Route]()
     private let meh: CGEventFlags = [.maskControl, .maskAlternate, .maskShift]
-    private var hyper: CGEventFlags { meh.union(.maskCommand) }
+    private let hyper: CGEventFlags = [.maskControl, .maskAlternate, .maskShift, .maskCommand]
 
     func start() {
         // --- 更新应用收到 SIGTERM 时也走正常退出，撤回临时映射 ---
@@ -35,55 +48,102 @@ final class KeyboardEngine: NSObject {
         handler.setEventHandler { NSApp.terminate(nil) }
         handler.resume()
         termination = handler
-        DistributedNotificationCenter.default().addObserver(self, selector: #selector(reload),
+        DistributedNotificationCenter.default().addObserver(self, selector: #selector(reloadFromNotification),
             name: KeyFeature.changed, object: nil)
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(reset),
             name: NSWorkspace.willSleepNotification, object: nil)
-        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(reload),
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(reloadFromNotification),
             name: NSWorkspace.didWakeNotification, object: nil)
-        reload()
+        reload(forceMapping: true)
     }
 
     @objc private func reset() {
         capsDown = nil
         optionDown = false
         alone = false
-        routes.removeAll()
+        routes.removeAll(keepingCapacity: true)
     }
 
-    func stop() {
+    private func teardownTap() {
         reset()
         if let source { CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes) }
         if let tap { CFMachPortInvalidate(tap) }
         tap = nil
         source = nil
-        features.removeAll()
-        CapsMapping.restore()
+        activeMask = 0
+        features = []
     }
 
-    @objc func reload() {
-        UserDefaults.standard.synchronize()
-        var next = Set(KeyFeature.allCases.filter { $0.enabled })
-        if !next.contains(.hyper) { next.remove(.escape) }
+    func stop() {
+        terminated = true
+        reloadGeneration &+= 1
+        teardownTap()
+        capsQueue.sync { CapsMapping.restore() }
+    }
+
+    @objc private func reloadFromNotification() {
+        reload(forceMapping: true)
+    }
+
+    func reload(forceMapping: Bool = true) {
+        guard !terminated else { return }
+        reloadGeneration &+= 1
+        let generation = reloadGeneration
+        var desired: FeatureMask = []
+        if KeyFeature.hyper.enabled { desired.insert(.hyper) }
+        if desired.contains(.hyper), KeyFeature.escape.enabled { desired.insert(.escape) }
+        if KeyFeature.meh.enabled { desired.insert(.meh) }
+        if KeyFeature.navigation.enabled { desired.insert(.navigation) }
         // 即使没有选择改键，也要拦截直接按下四个修饰键的诊断组合。
-        guard AXIsProcessTrusted(), install() else {
-            stop()
-            report("键盘增强未运行，请检查辅助功能授权后重试")
+        let wantHyper = desired.contains(.hyper)
+        let reuseHyper = wantHyper && features.contains(.hyper) && !forceMapping && !mappingPending
+        var immediate = desired
+        if !features.contains(.hyper) {
+            immediate.subtract([.hyper, .escape])
+        }
+        guard apply(immediate) else { return }
+        if reuseHyper {
+            report("")
             return
         }
-        if !next.contains(.hyper) { CapsMapping.restore() }
-        var problem = ""
-        if next.contains(.hyper) && !CapsMapping.install() {
-            next.remove(.hyper)
-            next.remove(.escape)
-            problem = "Caps Lock 未启用，请检查系统改键冲突后重试"
-        } else if !next.contains(.hyper) && CapsMapping.owned {
-            problem = "菜单键映射恢复失败，请重试"
+
+        // --- 关闭也要排队，等先前的安装结束后再由 restore 判断映射归属。 ---
+        mappingPending = true
+        capsQueue.async { [weak self] in
+            var next = desired
+            var problem = ""
+            if wantHyper {
+                if !CapsMapping.install() {
+                    next.remove(.hyper)
+                    next.remove(.escape)
+                    problem = "Caps Lock 未启用，请检查系统改键冲突后重试"
+                }
+            } else {
+                CapsMapping.restore()
+                if CapsMapping.owned {
+                    problem = "菜单键映射恢复失败，请重试"
+                }
+            }
+            DispatchQueue.main.async {
+                guard let self, !self.terminated, self.reloadGeneration == generation else { return }
+                self.mappingPending = false
+                if self.apply(next) { self.report(problem) }
+            }
+        }
+    }
+
+    // --- 即时配置与后台结果共用一条路径，停用时不等待 hidutil 返回。 ---
+    private func apply(_ next: FeatureMask) -> Bool {
+        guard AXIsProcessTrusted(), install(mask: Self.eventMask(for: next)) else {
+            teardownTap()
+            capsQueue.async { CapsMapping.restore() }
+            report("键盘增强未运行，请检查辅助功能授权后重试")
+            return false
         }
         if !next.contains(.hyper) { capsDown = nil; alone = false }
         if !next.contains(.meh) { optionDown = false }
         features = next
-        report(problem)
+        return true
     }
 
     private func report(_ message: String) {
@@ -91,13 +151,30 @@ final class KeyboardEngine: NSObject {
             userInfo: nil, deliverImmediately: true)
     }
 
-    private func install() -> Bool {
-        if let tap, CFMachPortIsValid(tap) {
+    private static func eventMask(for features: FeatureMask) -> CGEventMask {
+        var mask: CGEventMask = (1 << CGEventType.keyDown.rawValue) | (1 << CGEventType.keyUp.rawValue)
+        let escape = features.contains(.hyper) && features.contains(.escape)
+        if features.contains(.meh) || escape {
+            mask |= (1 << CGEventType.flagsChanged.rawValue)
+        }
+        if escape {
+            mask |= (1 << CGEventType.leftMouseDown.rawValue)
+                | (1 << CGEventType.rightMouseDown.rawValue)
+                | (1 << CGEventType.otherMouseDown.rawValue)
+        }
+        return mask
+    }
+
+    private func install(mask: CGEventMask) -> Bool {
+        if let tap, CFMachPortIsValid(tap), activeMask == mask {
             if !CGEvent.tapIsEnabled(tap: tap) { CGEvent.tapEnable(tap: tap, enable: true) }
             return CGEvent.tapIsEnabled(tap: tap)
         }
-        let types: [CGEventType] = [.keyDown, .keyUp, .flagsChanged, .leftMouseDown, .rightMouseDown, .otherMouseDown]
-        let mask = types.reduce(CGEventMask(0)) { $0 | (1 << $1.rawValue) }
+        if let source { CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes) }
+        if let tap { CFMachPortInvalidate(tap) }
+        self.tap = nil
+        self.source = nil
+        self.activeMask = 0
         guard let port = CGEvent.tapCreate(tap: .cghidEventTap, place: .headInsertEventTap,
             options: .defaultTap, eventsOfInterest: mask, callback: { proxy, type, event, context in
                 guard let context else { return Unmanaged.passUnretained(event) }
@@ -107,6 +184,7 @@ final class KeyboardEngine: NSObject {
             let source = CFMachPortCreateRunLoopSource(nil, port, 0) else { return false }
         self.tap = port
         self.source = source
+        self.activeMask = mask
         CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
         CGEvent.tapEnable(tap: port, enable: true)
         let enabled = CGEvent.tapIsEnabled(tap: port)
@@ -163,9 +241,9 @@ final class KeyboardEngine: NSObject {
         if type == .keyDown && (routes[key] == nil || event.getIntegerValueField(.keyboardEventAutorepeat) == 0) {
             routes[key] = nil
             let full = event.flags.union(extra).isSuperset(of: hyper)
-            if full && [kVK_ANSI_Comma,kVK_ANSI_Period,kVK_ANSI_Slash].contains(key) {
+            if full && Self.isDiagnosticKey(key) {
                 routes[key] = .block
-            } else if full && features.contains(.navigation), let arrow = Self.arrows[key] {
+            } else if full && features.contains(.navigation), let arrow = Self.arrowKey(for: key) {
                 routes[key] = .arrow(arrow, key == kVK_ANSI_Semicolon)
             } else if !extra.isEmpty {
                 routes[key] = .modified(extra)
@@ -183,6 +261,19 @@ final class KeyboardEngine: NSObject {
         return true
     }
 
-    private static let arrows = [kVK_ANSI_H:kVK_LeftArrow, kVK_ANSI_J:kVK_DownArrow,
-        kVK_ANSI_K:kVK_UpArrow, kVK_ANSI_L:kVK_RightArrow, kVK_ANSI_Semicolon:kVK_RightArrow]
+    @inline(__always)
+    private static func isDiagnosticKey(_ key: Int) -> Bool {
+        key == kVK_ANSI_Comma || key == kVK_ANSI_Period || key == kVK_ANSI_Slash
+    }
+
+    @inline(__always)
+    private static func arrowKey(for key: Int) -> Int? {
+        switch key {
+        case kVK_ANSI_H: return kVK_LeftArrow
+        case kVK_ANSI_J: return kVK_DownArrow
+        case kVK_ANSI_K: return kVK_UpArrow
+        case kVK_ANSI_L, kVK_ANSI_Semicolon: return kVK_RightArrow
+        default: return nil
+        }
+    }
 }

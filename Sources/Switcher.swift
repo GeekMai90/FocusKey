@@ -52,13 +52,55 @@ final class Switcher {
             guard let app = try? await ws.openApplication(at: url, configuration: config),
                   app.bundleIdentifier == bundleID, !Task.isCancelled,
                   focusEnabled, let focusProfile else { return }
-            for _ in 0..<100 {
-                if Task.isCancelled { return }
-                if app.isActive { break }
-                try? await Task.sleep(nanoseconds: 30_000_000)
+            if !app.isActive {
+                await waitUntilActive(app, timeoutNanoseconds: 3_000_000_000)
             }
             guard !Task.isCancelled, app.isActive, AXIsProcessTrusted() else { return }
             _ = await Composer.focus(pid: app.processIdentifier, profile: focusProfile)
+        }
+    }
+
+    @MainActor
+    private func waitUntilActive(_ app: NSRunningApplication, timeoutNanoseconds: UInt64) async {
+        if app.isActive || Task.isCancelled { return }
+        let pid = app.processIdentifier
+        var observer: NSObjectProtocol?
+        var timeout: Task<Void, Never>?
+        var resumed = false
+        var continuationBox: CheckedContinuation<Void, Never>?
+
+        func finish() {
+            guard !resumed else { return }
+            resumed = true
+            if let observer { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
+            observer = nil
+            timeout?.cancel()
+            timeout = nil
+            continuationBox?.resume()
+            continuationBox = nil
+        }
+
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                continuationBox = continuation
+                observer = NSWorkspace.shared.notificationCenter.addObserver(
+                    forName: NSWorkspace.didActivateApplicationNotification,
+                    object: nil,
+                    queue: .main
+                ) { note in
+                    let active = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+                    if active?.processIdentifier == pid || app.isActive {
+                        MainActor.assumeIsolated { finish() }
+                    }
+                }
+                timeout = Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: timeoutNanoseconds)
+                    finish()
+                }
+                if app.isActive || Task.isCancelled { finish() }
+            }
+        } onCancel: {
+            Task { @MainActor in finish() }
         }
     }
 }

@@ -96,7 +96,6 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         keyboard?.stop()
         try? control?.close()
-        if settingsOnly { UserDefaults.standard.synchronize() }
     }
 
     // --- 设置窗口只在用户打开期间占用图形资源 ---
@@ -135,9 +134,8 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func resumeShortcuts() {
         control = nil
         panel = nil
-        UserDefaults.standard.synchronize()
         apps = AppEntry.loadAll()
-        keyboard?.reload()
+        keyboard?.reload(forceMapping: false)
     }
 
     private func presentWindow(settings: Bool) {
@@ -200,6 +198,5 @@ struct AppEntry: Identifiable {
             items += old["customApplications"] as? [[String: Any]] ?? []
         }
         defaults.set(items, forKey: "applications")
-        defaults.synchronize()
     }
 }

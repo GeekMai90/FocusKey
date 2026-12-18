@@ -9,8 +9,14 @@ import ServiceManagement
 
 final class KeyboardOptions: TopDownView {
     private let status = NSTextField(labelWithString: "")
-    private lazy var retry = NSButton(title: "刷新", target: self, action: #selector(refresh))
+    private lazy var retry = NSButton(title: "刷新", target: self, action: #selector(retryRefresh))
     private var switches = [KeyFeature: NSSwitch]()
+    private var initialized = false
+    private var hasError = false
+
+    deinit {
+        DistributedNotificationCenter.default().removeObserver(self)
+    }
 
     func configure() {
         let title = NSTextField(labelWithString: "键盘增强")
@@ -56,6 +62,8 @@ final class KeyboardOptions: TopDownView {
 
     @objc private func receive(_ note: Notification) {
         let message = note.object as? String ?? ""
+        initialized = true
+        hasError = !message.isEmpty
         status.stringValue = message
         retry.isHidden = message.isEmpty
     }
@@ -63,17 +71,22 @@ final class KeyboardOptions: TopDownView {
     @objc private func change(_ sender: NSSwitch) {
         guard let feature = switches.first(where: { $0.value === sender })?.key else { return }
         UserDefaults.standard.set(sender.state == .on, forKey: "keyboard." + feature.rawValue)
-        refresh()
+        refresh(notify: true)
     }
 
-    @objc func refresh() {
+    @objc private func retryRefresh() {
+        refresh(notify: true)
+    }
+
+    func refresh(notify: Bool = false) {
         for (feature, control) in switches {
             control.isEnabled = feature != .escape || KeyFeature.hyper.enabled
             control.state = control.isEnabled && feature.enabled ? .on : .off
         }
-        UserDefaults.standard.synchronize()
-        DistributedNotificationCenter.default().postNotificationName(KeyFeature.changed, object: nil,
-            userInfo: nil, deliverImmediately: true)
+        if notify || !initialized || hasError {
+            DistributedNotificationCenter.default().postNotificationName(KeyFeature.changed, object: nil,
+                userInfo: nil, deliverImmediately: true)
+        }
     }
 }
 
@@ -82,6 +95,7 @@ final class SystemOptions: SettingsSurface {
     private let login = NSSwitch()
     private let approval = NSButton()
     private var status: NSTextField!
+    private var lastTrusted: Bool?
     private let requestKey = "requestedAccessibility"
     private let loginY: CGFloat = 23
     private let privacyY: CGFloat = 69
@@ -118,8 +132,11 @@ final class SystemOptions: SettingsSurface {
         styleCard()
     }
 
-    func refresh() {
+    @discardableResult
+    func refresh() -> Bool {
         let trusted = AXIsProcessTrusted()
+        let changed = lastTrusted != nil && lastTrusted != trusted
+        lastTrusted = trusted
         let requested = UserDefaults.standard.bool(forKey:requestKey)
         privacy.isHidden = trusted
         privacy.title = requested ? "打开系统设置" : "请求权限"
@@ -130,6 +147,7 @@ final class SystemOptions: SettingsSurface {
         let state = SMAppService.mainApp.status
         login.state = state == .enabled ? .on : .off
         approval.isHidden = state != .requiresApproval
+        return changed
     }
 
     @objc private func request() {
