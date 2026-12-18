@@ -1,7 +1,7 @@
 /**
  * [INPUT]: 用户显式启用状态（CFPreferences 权威读写 + 父子 --screen-key-ipc 管道五帧 fail-closed 同步）、Input Monitoring 授权、只读 Core Graphics 事件、输入源变化通知与 ScreenKeyOverlay
  * [OUTPUT]: 按需安装 listen-only 事件 tap、每事件前权威校验本地通道故障/关闭门禁/跨进程状态/权限/安全输入、仅以键码集合追踪按压状态并把短暂组合键交给浮层
- * [POS]: 菜单栏进程唯一的按键观察入口，服务层不保留任何按键字符；关闭先发 FKD 锁门禁停 tap 清浮层，仅 CFPreferencesAppSynchronize 成功后发 FKC，仅明确开启且同步+写管道成功发 FKE，普通 FKR 同步失败仅回滚该偏好并报 UI 错误且不解锁门禁，正常退出发 FKB 区分预期与意外空 EOF；写管道失败立即关闭 STDOUT_FILENO 制造意外 EOF 并向调用方/UI 返回失败；父进程关闭 read end 区分正常 FKB 排空关闭（不置故障门禁）、IPC 终止性故障先停 tap 清 HUD 置 channelFailed+disabledLatch 再关读端、以及 stop() 退出先停 tap 清浮层再关读端；异常通道实例终止失效，父进程 channelFailed/disabledLatch 仅可由重启菜单栏进程、菜单栏本地显式 toggle() 开启且同步确认或新建健康管道的显式 FKE 且权威状态确认后恢复；事件路径逐事件校验安全状态，无事件空闲期由应用切换通知与 0.25s best-effort idle polling 清理，停用或休眠时零定时唤醒
+ * [POS]: 菜单栏进程唯一的按键观察入口，服务层不保留任何按键字符；启用后即启动 0.25s best-effort idle polling（早于权限/安全输入检查，含未授权/未知权限期），仅授权且非安全输入时创建只读 tap，停用或休眠时零定时唤醒；子进程关闭先写 FKD 请求再同步（无同步前 ACK，不保证父进程清浮层先于子进程同步完成），父进程收 FKD 后锁门禁停 tap 清浮层；普通关闭保留热键，仅清空快捷键才注销；仅同步成功且权威 enabled=false 后发 FKC，父进程在 !channelFailed && !state.enabled 时仅解普通 disabledLatch（不绕过权威 enabled=false，且 terminal channelFailed 仍阻止恢复）；仅明确开启且同步+写管道成功发 FKE，普通 FKR 同步失败仅回滚该偏好并报 UI 错误且不解锁门禁，正常退出发 FKB 区分预期与意外空 EOF；写管道失败立即关闭 STDOUT_FILENO 制造意外 EOF 并向调用方/UI 返回失败；父进程关闭 read end 区分正常 FKB 排空关闭（不置故障门禁）、IPC 终止性故障先停 tap 清 HUD 置 channelFailed+disabledLatch 再关读端、以及 stop() 退出先停 tap 清浮层再关读端；异常通道实例终止失效，终止性 channelFailed 仅可由重启菜单栏进程、菜单栏本地显式 toggle() 开启且同步确认或新建健康管道的显式 FKE 且权威状态确认后恢复；事件路径逐事件校验安全状态
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
 import AppKit
