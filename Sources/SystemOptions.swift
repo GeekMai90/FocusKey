@@ -576,10 +576,12 @@ struct GeneralSettingsPage: View {
                     let badge = inputStatusLabel
                     StatusBadgeView(text: badge.text, color: badge.color)
                         .help(store.secureInputEnabled ? "当前处于 macOS 安全输入状态，已暂停按键监听并清空浮层" : "")
-                    Button(store.inputPermission == .unknown ? "请求权限" : "打开系统设置") {
-                        store.requestInputMonitoring()
+                    if store.inputPermission != .granted {
+                        Button(store.inputPermission == .unknown ? "请求权限" : "打开系统设置") {
+                            store.requestInputMonitoring()
+                        }
+                        .controlSize(.small)
                     }
-                    .controlSize(.small)
                 }
             } header: {
                 Text("系统权限")
