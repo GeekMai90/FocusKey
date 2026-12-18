@@ -1,7 +1,7 @@
 /**
  * [INPUT]: 按键显示服务的组合键标签数组、修饰键状态、已授权开启提示与外观偏好
  * [OUTPUT]: 可拖动、非激活、内容自适应紧致尺寸的原生液态玻璃（macOS 26 NSGlassEffectView / 旧版 NSVisualEffectView）浮层
- * [POS]: 独占所有屏幕文本生命周期，淡出结束或停用/失权/安全输入清理时立即释放全部 token、修饰符与提示字符串，仅持久化用户拖动后的浮层坐标
+ * [POS]: 独占所有屏幕文本生命周期：Default/Minimal 淡出结束调用 clear() 释放全部状态并隐藏面板；Svelte 停留淡出清除按键文本与提示并保留实时修饰键 HUD 与底板；停用、失权、安全输入、休眠、切离 Svelte 或 clear() 时立即释放全部 token、修饰符与提示字符串并隐藏面板，仅持久化用户拖动后的浮层坐标
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
 import AppKit
@@ -46,7 +46,15 @@ final class ScreenKeyOverlay: NSObject, NSWindowDelegate {
         display.displayAppearance = appearance
         applyStateAndResize()
         if appearance.visualizer == .svelte {
-            showSvelteIfNeeded()
+            if currentNotice != nil {
+                return
+            }
+            if currentTokens.isEmpty {
+                showSvelteIfNeeded()
+            } else if previousVisualizer != .svelte || timingChanged {
+                present()
+                scheduleFade(appearance)
+            }
         } else if previousVisualizer == .svelte, currentTokens.isEmpty, currentNotice == nil {
             clear()
         } else if previousVisualizer != appearance.visualizer, !currentTokens.isEmpty {
@@ -101,7 +109,7 @@ final class ScreenKeyOverlay: NSObject, NSWindowDelegate {
     }
 
     func showSvelteIfNeeded() {
-        guard appearance.visualizer == .svelte else { return }
+        guard appearance.visualizer == .svelte, currentNotice == nil, currentTokens.isEmpty else { return }
         applyStateAndResize()
         present()
     }

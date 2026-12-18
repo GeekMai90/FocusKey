@@ -1,7 +1,7 @@
 /**
  * [INPUT]: FocusMark、用户应用清单、ChatApp 聚焦能力、KeyboardEngine、ScreenKeyDisplay、Updater、UpdateSwapper 和 SettingsController
  * [OUTPUT]: 菜单栏控制启动器与按键浮层，右键直达设置和更新；全尺寸内容透明标题栏与 unified 样式承载 SwiftUI 液态玻璃设置窗口；按需启动安全更新 helper
- * [POS]: 按键显示与按键映射由菜单栏进程分别持有，设置子进程通过共享偏好、启动参数与管道交接配置和分区切换
+ * [POS]: 按键显示与按键映射由菜单栏进程分别持有，设置子进程通过共享偏好、启动参数与双向管道交接分区切换和屏幕键关闭/刷新同步信号
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
 import AppKit
@@ -259,7 +259,11 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuD
         guard let executable = Bundle.main.executableURL else { return }
         let child = Process()
         child.executableURL = executable
-        child.arguments = ["--settings-window", "--parent-pid", String(ProcessInfo.processInfo.processIdentifier)]
+        child.arguments = [
+            "--settings-window",
+            "--parent-pid", String(ProcessInfo.processInfo.processIdentifier),
+            "--screen-key-ipc"
+        ]
         if let section {
             child.arguments?.append(contentsOf: ["--section", section.rawValue])
         } else if about {
@@ -269,7 +273,9 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuD
             if checkUpdates { child.arguments?.append("--check-updates") }
         }
         let pipe = Pipe()
+        let syncPipe = Pipe()
         child.standardInput = pipe
+        child.standardOutput = syncPipe
         child.terminationHandler = { [weak self] _ in
             DispatchQueue.main.async { [weak self] in self?.resumeShortcuts() }
         }
@@ -277,9 +283,12 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuD
         apps.forEach { $0.shortcut.detach() }
         panel = child
         control = pipe.fileHandleForWriting
+        screenKey?.attachSettingsChannel(syncPipe.fileHandleForReading)
         do {
             try child.run()
+            try? syncPipe.fileHandleForWriting.close()
         } catch {
+            try? syncPipe.fileHandleForWriting.close()
             child.terminationHandler = nil
             resumeShortcuts()
             NSAlert(error: error).runModal()
@@ -289,8 +298,10 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuD
     private func resumeShortcuts() {
         control = nil
         panel = nil
+        screenKey?.detachSettingsChannel()
         apps = AppEntry.loadAll()
         keyboard?.reload(forceMapping: false)
+        screenKey?.reload()
     }
 
     private func presentWindow(settings: Bool, checkUpdates: Bool = false, about: Bool = false, section: SettingsSection? = nil) {
