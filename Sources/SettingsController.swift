@@ -1,6 +1,6 @@
 /**
  * [INPUT]: AppEntry 的热键、NSWorkspace 图标、SystemOptions 与 KeyboardOptions，依赖 NSOpenPanel 选择应用
- * [OUTPUT]: 可增删的应用列表、Hyper/Meh 键帽、聚焦与启用开关列、键盘增强设置
+ * [OUTPUT]: 图文成组居中的添加按钮、可增删的应用列表、Hyper/Meh 键帽、聚焦与启用开关列、键盘增强设置
  * [POS]: 两页共用按六行列表确定的窗口尺寸，切页只切换内容，超出六行仅滚动列表
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
@@ -14,6 +14,34 @@ class TopDownView: NSView {
         let line = NSBox(frame: NSRect(x: inset, y: y, width: bounds.width - inset - 16, height: 1))
         line.boxType = .separator
         addSubview(line)
+    }
+}
+
+// --- 图文共用中心线，点击与辅助功能由原生按钮统一处理 ---
+private final class AddApplicationContent: NSStackView {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    static func install(in button: NSButton) {
+        let icon = NSImageView()
+        icon.image = NSImage(systemSymbolName: "plus", accessibilityDescription: nil)
+        icon.contentTintColor = .controlTextColor
+        let label = NSTextField(labelWithString: "添加应用")
+        label.font = .systemFont(ofSize: 13)
+        label.textColor = .controlTextColor
+        button.setAccessibilityLabel(label.stringValue)
+        label.setAccessibilityElement(false)
+        icon.setAccessibilityElement(false)
+
+        let content = AddApplicationContent(views: [icon, label])
+        content.orientation = .horizontal
+        content.alignment = .centerY
+        content.spacing = 4
+        content.translatesAutoresizingMaskIntoConstraints = false
+        button.addSubview(content)
+        NSLayoutConstraint.activate([
+            content.centerXAnchor.constraint(equalTo: button.centerXAnchor),
+            content.centerYAnchor.constraint(equalTo: button.centerYAnchor)
+        ])
     }
 }
 
@@ -95,12 +123,10 @@ final class SettingsController: NSViewController {
         heading.sizeToFit()
         heading.setFrameOrigin(NSPoint(x: 0, y: 23 - round(heading.frame.height / 2)))
         launcherHeader.addSubview(heading)
-        let add = NSButton(title: "添加应用", target: self, action: #selector(addApplication))
+        let add = NSButton(title: "", target: self, action: #selector(addApplication))
         add.bezelStyle = .rounded
-        add.image = NSImage(systemSymbolName: "plus", accessibilityDescription: nil)
-        add.imagePosition = .imageLeading
-        add.font = .systemFont(ofSize: 13)
         add.frame = NSRect(x: Columns.width - 100, y: 9, width: 100, height: 28)
+        AddApplicationContent.install(in: add)
         launcherHeader.addSubview(add)
         let settings = NSButton(image: NSImage(systemSymbolName: "gearshape", accessibilityDescription: "设置")!,
                                 target: self, action: #selector(showSettings))
