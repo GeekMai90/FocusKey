@@ -11,7 +11,7 @@ trap 'rm -rf "$TMP_DIR"' EXIT
 
 echo "==> 1. Compiling and running Updater regression tests in $TMP_DIR"
 xcrun swiftc -swift-version 5 \
-    -target "$(uname -m)-apple-macosx14.0" \
+    -target "$(uname -m)-apple-macosx26.0" \
     -parse-as-library \
     "$REPO_ROOT/Sources/Updater.swift" \
     "$REPO_ROOT/Tests/UpdaterTests.swift" \

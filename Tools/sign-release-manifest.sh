@@ -11,7 +11,7 @@ if [[ "${1:-}" == "build" ]]; then
     OUT_BIN="${2:?Usage: $0 build <output-binary-path>}"
     mkdir -p "$(dirname "$OUT_BIN")"
     xcrun swiftc -swift-version 5 \
-        -target "$(uname -m)-apple-macosx14.0" \
+        -target "$(uname -m)-apple-macosx26.0" \
         -parse-as-library \
         "$REPO_ROOT/Sources/Updater.swift" \
         "$REPO_ROOT/Tools/ReleaseManifestTool.swift" \
@@ -23,7 +23,7 @@ TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/focuskey-manifest-tool.XXXXXX")"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
 xcrun swiftc -swift-version 5 \
-    -target "$(uname -m)-apple-macosx14.0" \
+    -target "$(uname -m)-apple-macosx26.0" \
     -parse-as-library \
     "$REPO_ROOT/Sources/Updater.swift" \
     "$REPO_ROOT/Tools/ReleaseManifestTool.swift" \

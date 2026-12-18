@@ -26,7 +26,7 @@ jobs:
   # 无密钥验证与演练任务：PR、手动演练与稳定标签推送均先执行真实测试、模拟草稿校验与无密干跑。
   verify:
     name: Verify & Dry-Run Package
-    runs-on: macos-15
+    runs-on: macos-26-intel
     permissions:
       contents: read
     steps:
@@ -35,6 +35,26 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Assert macOS 26+ SDK and runner diagnostics
+        shell: bash
+        run: |
+          set -euo pipefail
+          HOST_ARCH="$(uname -m)"
+          OS_VER="$(sw_vers -productVersion)"
+          SDK_PATH="$(xcrun --sdk macosx --show-sdk-path)"
+          SDK_VER="$(xcrun --sdk macosx --show-sdk-version)"
+          echo "Host arch: $HOST_ARCH"
+          echo "macOS version: $OS_VER"
+          xcodebuild -version || true
+          xcrun swiftc --version
+          echo "macOS SDK path: $SDK_PATH"
+          echo "macOS SDK version: $SDK_VER"
+          SDK_MAJOR="${SDK_VER%%.*}"
+          if [[ ! "$SDK_MAJOR" =~ ^[0-9]+$ || "$SDK_MAJOR" -lt 26 ]]; then
+            echo "::error::FocusKey requires macOS 26+ SDK, got SDK $SDK_VER ($SDK_PATH)"
+            exit 1
+          fi
+
       - name: Validate version and Info.plist consistency
         id: meta
         shell: bash
@@ -42,11 +62,22 @@ jobs:
           set -euo pipefail
           BUNDLE_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' Info.plist)"
           PLIST_VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Info.plist)"
+          MIN_OS="$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' Info.plist)"
+          MIN_OS_MAJOR="${MIN_OS%%.*}"
+          if [[ ! "$MIN_OS_MAJOR" =~ ^[0-9]+$ || "$MIN_OS_MAJOR" -lt 26 ]]; then
+            echo "::error::LSMinimumSystemVersion must be >= 26.0, got: $MIN_OS"
+            exit 1
+          fi
           BUILD_NUM="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' Info.plist)"
           MIN_OS="$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' Info.plist)"
 
           if [[ "$BUNDLE_ID" != "com.geekmai.focuskey" ]]; then
             echo "::error::Unexpected CFBundleIdentifier: $BUNDLE_ID"
+            exit 1
+          fi
+          MIN_OS_MAJOR="${MIN_OS%%.*}"
+          if [[ ! "$MIN_OS_MAJOR" =~ ^[0-9]+$ || "$MIN_OS_MAJOR" -lt 26 ]]; then
+            echo "::error::LSMinimumSystemVersion must be >= 26.0, got: $MIN_OS"
             exit 1
           fi
           if [[ ! "$PLIST_VER" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
@@ -258,7 +289,7 @@ jobs:
     name: Build, Sign Manifest & Publish Release
     needs: verify
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    runs-on: macos-15
+    runs-on: macos-26-intel
     environment: release
     permissions:
       contents: write
@@ -267,6 +298,26 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      - name: Assert macOS 26+ SDK and runner diagnostics
+        shell: bash
+        run: |
+          set -euo pipefail
+          HOST_ARCH="$(uname -m)"
+          OS_VER="$(sw_vers -productVersion)"
+          SDK_PATH="$(xcrun --sdk macosx --show-sdk-path)"
+          SDK_VER="$(xcrun --sdk macosx --show-sdk-version)"
+          echo "Host arch: $HOST_ARCH"
+          echo "macOS version: $OS_VER"
+          xcodebuild -version || true
+          xcrun swiftc --version
+          echo "macOS SDK path: $SDK_PATH"
+          echo "macOS SDK version: $SDK_VER"
+          SDK_MAJOR="${SDK_VER%%.*}"
+          if [[ ! "$SDK_MAJOR" =~ ^[0-9]+$ || "$SDK_MAJOR" -lt 26 ]]; then
+            echo "::error::FocusKey requires macOS 26+ SDK, got SDK $SDK_VER ($SDK_PATH)"
+            exit 1
+          fi
 
       - name: Re-validate strict stable vX.Y.Z tag and Info.plist
         id: meta
@@ -280,6 +331,12 @@ jobs:
           fi
           VERSION="${TAG#v}"
           PLIST_VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Info.plist)"
+          MIN_OS="$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' Info.plist)"
+          MIN_OS_MAJOR="${MIN_OS%%.*}"
+          if [[ ! "$MIN_OS_MAJOR" =~ ^[0-9]+$ || "$MIN_OS_MAJOR" -lt 26 ]]; then
+            echo "::error::LSMinimumSystemVersion must be >= 26.0, got: $MIN_OS"
+            exit 1
+          fi
           if [[ "$VERSION" != "$PLIST_VER" ]]; then
             echo "::error::Tag version ($VERSION) != Info.plist ($PLIST_VER)"
             exit 1

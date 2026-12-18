@@ -1,7 +1,7 @@
 /**
  * [INPUT]: SwiftUI/AppKit 原生组件、macOS 26 Liquid Glass API、SettingsSection 定义与辅助功能外观设置
  * [OUTPUT]: 五分区枚举（含彩色连续圆角图标与搜索关键词）、共享 Hyper/Meh 键帽录制控件、原生玻璃按钮/容器兼容封装与分组设置行辅助视图
- * [POS]: 统一 FocusKey 设置窗口的 macOS 26 Tahoe 视觉规范，并在 macOS 14/15 自动降级为原生系统控件外观
+ * [POS]: 统一 FocusKey 设置窗口的 macOS 26 Tahoe 原生 Liquid Glass 视觉规范与复用控件
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
 import AppKit
@@ -149,22 +149,14 @@ struct StatusBadgeView: View {
     }
 }
 
-// --- macOS 26 原生 Liquid Glass 按钮样式封装，旧版系统平滑回退原生样式 ---
+// --- macOS 26 原生 Liquid Glass 按钮样式封装 ---
 extension View {
     @ViewBuilder
     func adaptiveGlassButton(prominent: Bool = false) -> some View {
-        if #available(macOS 26.0, *) {
-            if prominent {
-                self.buttonStyle(.glassProminent)
-            } else {
-                self.buttonStyle(.glass)
-            }
+        if prominent {
+            self.buttonStyle(.glassProminent)
         } else {
-            if prominent {
-                self.buttonStyle(.borderedProminent)
-            } else {
-                self.buttonStyle(.bordered)
-            }
+            self.buttonStyle(.glass)
         }
     }
 }
@@ -180,13 +172,7 @@ struct AdaptiveGlassGroup<Content: View>: View {
     }
 
     var body: some View {
-        if #available(macOS 26.0, *) {
-            GlassEffectContainer(spacing: spacing) {
-                HStack(spacing: spacing) {
-                    content()
-                }
-            }
-        } else {
+        GlassEffectContainer(spacing: spacing) {
             HStack(spacing: spacing) {
                 content()
             }

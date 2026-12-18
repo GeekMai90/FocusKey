@@ -302,13 +302,7 @@ struct SettingsRootView: View {
                 .navigationTitle(store.selection.title)
                 .toolbar {
                     // 保留统一 NSToolbar 存在，避免无按钮分区被系统卸载工具栏导致侧边栏与标题栏塌陷跳变
-                    if #available(macOS 26.0, *) {
-                        ToolbarSpacer(.flexible)
-                    } else {
-                        ToolbarItem(placement: .automatic) {
-                            Spacer(minLength: 0)
-                        }
-                    }
+                    ToolbarSpacer(.flexible)
                     if store.selection == .launcher {
                         ToolbarItemGroup(placement: .primaryAction) {
                             Button {

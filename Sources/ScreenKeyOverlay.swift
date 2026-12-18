@@ -1,6 +1,6 @@
 /**
  * [INPUT]: 按键显示服务的组合键标签数组、修饰键状态、已授权开启提示与外观偏好
- * [OUTPUT]: 可拖动、非激活、内容自适应紧致尺寸的原生液态玻璃（macOS 26 NSGlassEffectView / 旧版 NSVisualEffectView）浮层
+ * [OUTPUT]: 可拖动、非激活、内容自适应紧致尺寸的 macOS 26 原生液态玻璃（NSGlassEffectView）浮层
  * [POS]: 独占所有屏幕文本生命周期：Default/Minimal 淡出结束调用 clear() 释放全部状态并隐藏面板；Svelte 停留淡出清除按键文本与提示并保留实时修饰键 HUD 与底板；切离 Svelte 时仅在当前无按键文本与开启提示时立即调用 clear()（有文本或提示时走淡出后再 clear()）；调用 clear()（含停用、检测到失权/安全输入、休眠或 IPC 终止性故障）时立即释放全部 token、修饰符与提示字符串并隐藏面板，仅持久化用户拖动后的浮层坐标
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
@@ -9,7 +9,7 @@ import AppKit
 final class ScreenKeyOverlay: NSObject, NSWindowDelegate {
     private let panel: ScreenKeyPanel
     private let display = ScreenKeyOverlayView(frame: .zero)
-    private var backdropView: NSView?
+    private var backdropView: NSGlassEffectView?
     private var fadeWork: DispatchWorkItem?
     private var svelteFadeWork: DispatchWorkItem?
     private var generation: UInt64 = 0
@@ -149,7 +149,7 @@ final class ScreenKeyOverlay: NSObject, NSWindowDelegate {
         display.needsDisplay = true
     }
 
-    // --- macOS 26 原生 NSGlassEffectView 液态玻璃底板，macOS 14/15 平滑回退 NSVisualEffectView ---
+    // --- macOS 26 原生 NSGlassEffectView 液态玻璃底板 ---
     private func updateBackdrop(size: NSSize, cornerRadius: CGFloat, forceBackdrop: Bool = false) {
         let wantsBackdrop = forceBackdrop || appearance.bezelEnabled || appearance.visualizer == .svelte
         let rect = NSRect(origin: .zero, size: size)
@@ -170,45 +170,22 @@ final class ScreenKeyOverlay: NSObject, NSWindowDelegate {
             ? NSColor(calibratedWhite: 0.08, alpha: 0.55)
             : adjustedGlassTint(appearance.bezelColor)
 
-        if #available(macOS 26.0, *) {
-            let glass: NSGlassEffectView
-            if let existing = backdropView as? NSGlassEffectView {
-                glass = existing
-            } else {
-                display.removeFromSuperview()
-                let created = NSGlassEffectView(frame: rect)
-                created.style = .regular
-                created.contentView = display
-                backdropView = created
-                panel.contentView = created
-                glass = created
-            }
-            glass.frame = rect
-            glass.cornerRadius = cornerRadius
-            glass.tintColor = tint
-            display.frame = rect
+        let glass: NSGlassEffectView
+        if let existing = backdropView {
+            glass = existing
         } else {
-            let effect: NSVisualEffectView
-            if let existing = backdropView as? NSVisualEffectView {
-                effect = existing
-            } else {
-                display.removeFromSuperview()
-                let created = NSVisualEffectView(frame: rect)
-                created.material = .hudWindow
-                created.blendingMode = .behindWindow
-                created.state = .active
-                created.wantsLayer = true
-                created.layer?.masksToBounds = true
-                created.addSubview(display)
-                backdropView = created
-                panel.contentView = created
-                effect = created
-            }
-            effect.frame = rect
-            effect.layer?.cornerRadius = cornerRadius
-            effect.layer?.backgroundColor = tint.withAlphaComponent(min(tint.alphaComponent, 0.55)).cgColor
-            display.frame = rect
+            display.removeFromSuperview()
+            let created = NSGlassEffectView(frame: rect)
+            created.style = .regular
+            created.contentView = display
+            backdropView = created
+            panel.contentView = created
+            glass = created
         }
+        glass.frame = rect
+        glass.cornerRadius = cornerRadius
+        glass.tintColor = tint
+        display.frame = rect
     }
 
     private func adjustedGlassTint(_ color: NSColor) -> NSColor {

@@ -1,5 +1,5 @@
 # FocusKey - 用户自选应用的快捷启动器，ChatGPT、豆包和微信可单独开启输入框聚焦
-Swift 5 语言模式 + SwiftUI/AppKit 原生设置窗口与浮层 + ServiceManagement + Carbon HotKey/键盘布局 + Core Graphics 事件过滤 + IOKit Input Monitoring + hidutil + macOS Accessibility + CryptoKit + Security，最低 macOS 14（macOS 26 Tahoe 自动启用原生 Liquid Glass 侧边栏与浮动工具栏）。
+Swift 5 语言模式 + SwiftUI/AppKit 原生设置窗口与浮层 + ServiceManagement + Carbon HotKey/键盘布局 + Core Graphics 事件过滤 + IOKit Input Monitoring + hidutil + macOS Accessibility + CryptoKit + Security，最低 macOS 26（Tahoe 原生 Liquid Glass 侧边栏、浮动工具栏与浮层）。
 <directory>
 .github/ - GitHub Actions 最小权限验证、无密演练与稳定标签自动发布流水线，详见 .github/AGENTS.md
 Sources/ - 菜单栏与可选按键映射、用户授权后的屏幕按键浮层、GitHub 更新检查与安全自更新、按需启动的现代侧边栏五分区设置窗口（通用/快捷启动/按键映射/按键显示/关于）、快捷键与输入框识别，详见 Sources/AGENTS.md
