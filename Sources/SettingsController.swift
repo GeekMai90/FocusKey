@@ -1,7 +1,7 @@
 /**
  * [INPUT]: AppEntry 的热键、NSWorkspace 图标、SettingsShell、SystemOptionsStore、ScreenKeySettingsStore 与 AboutSettingsView，依赖 NSOpenPanel 选择应用
  * [OUTPUT]: 基于 NSHostingController + SwiftUI NavigationSplitView 的 macOS 26 Tahoe 液态玻璃五分区设置窗口（通用、快捷启动、键盘增强、按键显示、关于）
- * [POS]: 保持与 FocusKey 菜单栏/子进程 IPC 兼容，以原生加宽浮动液态玻璃侧边栏、上下文浮动工具栏与 Grouped Form 呈现全部既有功能，不复制偏好状态
+ * [POS]: 保持与 FocusKey 菜单栏/子进程 IPC 兼容，以原生加宽浮动液态玻璃侧边栏、常驻统一工具栏（ToolbarSpacer 防止无按钮分区 chrome 塌陷，仅快捷启动显示添加按钮）与 Grouped Form 呈现全部既有功能，不复制偏好状态
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
 import AppKit
@@ -245,6 +245,10 @@ final class SettingsController: NSHostingController<SettingsRootView> {
     @objc func showAbout() {
         store.select(.about)
     }
+
+    func showSection(_ section: SettingsSection) {
+        store.select(section)
+    }
 }
 
 // MARK: - 主导航视图（macOS 26 Tahoe Floating Inset Sidebar + 上下文 Floating Toolbar + Grouped Form）
@@ -296,6 +300,14 @@ struct SettingsRootView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .navigationTitle(store.selection.title)
                 .toolbar {
+                    // 保留统一 NSToolbar 存在，避免无按钮分区被系统卸载工具栏导致侧边栏与标题栏塌陷跳变
+                    if #available(macOS 26.0, *) {
+                        ToolbarSpacer(.flexible)
+                    } else {
+                        ToolbarItem(placement: .automatic) {
+                            Spacer(minLength: 0)
+                        }
+                    }
                     if store.selection == .launcher {
                         ToolbarItemGroup(placement: .primaryAction) {
                             Button {

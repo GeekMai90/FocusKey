@@ -52,10 +52,12 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
             let check = CommandLine.arguments.contains("--check-updates")
             let about = CommandLine.arguments.contains("--about")
+            let requestedSection = Self.parseSectionArgument()
             presentWindow(
                 settings: check || CommandLine.arguments.contains("--system-options"),
                 checkUpdates: check,
-                about: about
+                about: about,
+                section: requestedSection
             )
             return
         }
@@ -91,7 +93,9 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 self?.presentSwapFailureAlert(swapFailure)
             }
         }
-        if CommandLine.arguments.contains("--about") {
+        if let requestedSection = Self.parseSectionArgument() {
+            openWindow(settings: requestedSection == .general, about: requestedSection == .about, section: requestedSection)
+        } else if CommandLine.arguments.contains("--about") {
             openAbout()
         } else if CommandLine.arguments.contains("--system-options") {
             openSettings()
@@ -216,8 +220,14 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc private func openAbout() { openWindow(settings: false, about: true) }
     @objc private func checkUpdates() { openWindow(settings: true, checkUpdates: true) }
 
-    private func openWindow(settings: Bool, checkUpdates: Bool = false, about: Bool = false) {
-        if settingsOnly { presentWindow(settings: settings, checkUpdates: checkUpdates, about: about); return }
+    private static func parseSectionArgument() -> SettingsSection? {
+        guard let index = CommandLine.arguments.firstIndex(of: "--section"),
+              index + 1 < CommandLine.arguments.count else { return nil }
+        return SettingsSection(rawValue: CommandLine.arguments[index + 1])
+    }
+
+    private func openWindow(settings: Bool, checkUpdates: Bool = false, about: Bool = false, section: SettingsSection? = nil) {
+        if settingsOnly { presentWindow(settings: settings, checkUpdates: checkUpdates, about: about, section: section); return }
         if let panel {
             let code: UInt8 = about ? 4 : (checkUpdates ? 3 : (settings ? 2 : 1))
             if panel.isRunning { try? control?.write(contentsOf: Data([code])) }
@@ -227,7 +237,9 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let child = Process()
         child.executableURL = executable
         child.arguments = ["--settings-window", "--parent-pid", String(ProcessInfo.processInfo.processIdentifier)]
-        if about {
+        if let section {
+            child.arguments?.append(contentsOf: ["--section", section.rawValue])
+        } else if about {
             child.arguments?.append("--about")
         } else {
             if settings || checkUpdates { child.arguments?.append("--system-options") }
@@ -258,12 +270,14 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         keyboard?.reload(forceMapping: false)
     }
 
-    private func presentWindow(settings: Bool, checkUpdates: Bool = false, about: Bool = false) {
+    private func presentWindow(settings: Bool, checkUpdates: Bool = false, about: Bool = false, section: SettingsSection? = nil) {
         let window = self.window ?? makeWindow()
         self.window = window
         NSApp.activate(ignoringOtherApps: true)
         if let controller = window.contentViewController as? SettingsController {
-            if about {
+            if let section {
+                controller.showSection(section)
+            } else if about {
                 controller.showAbout()
             } else if checkUpdates {
                 controller.showUpdateCheck()
