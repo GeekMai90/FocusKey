@@ -1,7 +1,7 @@
 /**
- * [INPUT]: 用户显式启用状态（CFPreferences 权威读写 + 父子设置管道同步）、Input Monitoring 授权、只读 Core Graphics 事件、输入源变化通知与 ScreenKeyOverlay
- * [OUTPUT]: 按需安装 listen-only 事件 tap、每事件前权威校验启用/热键/权限/安全输入门禁、仅以键码集合追踪按压状态并把短暂组合键交给浮层
- * [POS]: 菜单栏进程唯一的按键观察入口，服务层不保留任何按键字符；停用/休眠时立即停止 tap 与监测定时器，失权/安全输入时立即停止 tap 并清空浮层与短暂状态
+ * [INPUT]: 用户显式启用状态（CFPreferences 权威读写 + 父子 --screen-key-ipc 管道 fail-closed 同步）、Input Monitoring 授权、只读 Core Graphics 事件、输入源变化通知与 ScreenKeyOverlay
+ * [OUTPUT]: 按需安装 listen-only 事件 tap、每事件前权威校验本地关闭门禁/跨进程状态/权限/安全输入、仅以键码集合追踪按压状态并把短暂组合键交给浮层
+ * [POS]: 菜单栏进程唯一的按键观察入口，服务层不保留任何按键字符；关闭时先 fail-closed 停 tap 清浮层再完成持久化同步，IPC 硬错误安全关闭；有事件时零漏检，无事件空闲期借应用切换通知与 0.25s（容差 0.05s，上限 ≤0.3s）监测定时器及时清理，停用或休眠时零定时唤醒
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
 import AppKit
@@ -78,24 +78,39 @@ enum ScreenKeyPermission {
 
 enum ScreenKeySyncSignal {
     case disabled
+    case disableCommitted
     case reload
+}
+
+enum ScreenKeyChannelEvent: Equatable {
+    case disabled
+    case disableCommitted
+    case reload
+    case channelError
 }
 
 enum ScreenKeySyncWriter {
     private static let enabled = CommandLine.arguments.contains("--screen-key-ipc")
     private static var configured = false
     private static let disableFrame = Array("\u{1E}FKD\n".utf8)
+    private static let disableCommitFrame = Array("\u{1E}FKC\n".utf8)
     private static let reloadFrame = Array("\u{1E}FKR\n".utf8)
 
-    static func notifyParent(_ signal: ScreenKeySyncSignal) {
-        guard enabled else { return }
+    @discardableResult
+    static func notifyParent(_ signal: ScreenKeySyncSignal) -> Bool {
+        guard enabled else { return true }
         if !configured {
             configured = true
             _ = fcntl(STDOUT_FILENO, F_SETNOSIGPIPE, 1)
         }
-        let bytes = signal == .disabled ? disableFrame : reloadFrame
-        bytes.withUnsafeBufferPointer { buffer in
-            guard var base = buffer.baseAddress else { return }
+        let bytes: [UInt8]
+        switch signal {
+        case .disabled: bytes = disableFrame
+        case .disableCommitted: bytes = disableCommitFrame
+        case .reload: bytes = reloadFrame
+        }
+        return bytes.withUnsafeBufferPointer { buffer in
+            guard var base = buffer.baseAddress else { return false }
             var remaining = buffer.count
             while remaining > 0 {
                 let written = Darwin.write(STDOUT_FILENO, base, remaining)
@@ -105,54 +120,61 @@ enum ScreenKeySyncWriter {
                 } else if written < 0 && errno == EINTR {
                     continue
                 } else {
-                    break
+                    return false
                 }
             }
+            return true
         }
     }
 }
 
 final class ScreenKeyParentChannel {
     private static let disableFrame = Data("\u{1E}FKD\n".utf8)
+    private static let disableCommitFrame = Data("\u{1E}FKC\n".utf8)
     private static let reloadFrame = Data("\u{1E}FKR\n".utf8)
 
     private var readHandle: FileHandle?
     private var source: DispatchSourceRead?
     private var buffer = Data()
-    private var onSignal: ((ScreenKeySyncSignal) -> Void)?
+    private var onEvents: (([ScreenKeyChannelEvent]) -> Void)?
 
     deinit {
         close()
     }
 
-    func attach(handle: FileHandle, onSignal: @escaping (ScreenKeySyncSignal) -> Void) {
+    @discardableResult
+    func attach(handle: FileHandle, onEvents: @escaping ([ScreenKeyChannelEvent]) -> Void) -> Bool {
         close()
         let fd = handle.fileDescriptor
         let flags = fcntl(fd, F_GETFL)
-        if flags >= 0 {
-            _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+        guard flags >= 0, fcntl(fd, F_SETFL, flags | O_NONBLOCK) >= 0 else {
+            try? handle.close()
+            return false
         }
         readHandle = handle
-        self.onSignal = onSignal
+        self.onEvents = onEvents
         let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: .main)
         source.setEventHandler { [weak self] in
             guard let self else { return }
-            let handler = self.onSignal
-            guard let signal = self.drainLatestSignal() else { return }
-            handler?(signal)
+            let handler = self.onEvents
+            let events = self.drainEvents()
+            guard !events.isEmpty else { return }
+            handler?(events)
         }
         source.setCancelHandler {
             try? handle.close()
         }
         self.source = source
         source.resume()
+        return true
     }
 
-    func drainLatestSignal() -> ScreenKeySyncSignal? {
-        guard let handle = readHandle else { return nil }
+    func drainEvents() -> [ScreenKeyChannelEvent] {
+        guard let handle = readHandle else { return [] }
         let fd = handle.fileDescriptor
         var chunk = [UInt8](repeating: 0, count: 256)
         var reachedEOF = false
+        var hardError = false
         while true {
             let count = Darwin.read(fd, &chunk, chunk.count)
             if count > 0 {
@@ -160,21 +182,30 @@ final class ScreenKeyParentChannel {
             } else if count == 0 {
                 reachedEOF = true
                 break
-            } else if errno == EINTR {
-                continue
             } else {
+                let code = errno
+                if code == EINTR {
+                    continue
+                }
+                if code == EAGAIN || code == EWOULDBLOCK {
+                    break
+                }
+                hardError = true
                 break
             }
         }
-        let signal = consumeBufferedFrames()
-        if reachedEOF {
+        var events = consumeBufferedFrames()
+        if hardError {
+            events.append(.channelError)
+            close()
+        } else if reachedEOF {
             close()
         }
-        return signal
+        return events
     }
 
     func close() {
-        onSignal = nil
+        onEvents = nil
         buffer.removeAll(keepingCapacity: false)
         readHandle = nil
         if let source {
@@ -183,8 +214,8 @@ final class ScreenKeyParentChannel {
         }
     }
 
-    private func consumeBufferedFrames() -> ScreenKeySyncSignal? {
-        var latest: ScreenKeySyncSignal?
+    private func consumeBufferedFrames() -> [ScreenKeyChannelEvent] {
+        var events = [ScreenKeyChannelEvent]()
         while let start = buffer.firstIndex(of: 0x1E) {
             if start > buffer.startIndex {
                 buffer.removeSubrange(buffer.startIndex..<start)
@@ -192,10 +223,13 @@ final class ScreenKeyParentChannel {
             guard buffer.count >= 5 else { break }
             let prefix = buffer.prefix(5)
             if prefix == Self.disableFrame {
-                latest = .disabled
+                events.append(.disabled)
+                buffer.removeFirst(5)
+            } else if prefix == Self.disableCommitFrame {
+                events.append(.disableCommitted)
                 buffer.removeFirst(5)
             } else if prefix == Self.reloadFrame {
-                latest = .reload
+                events.append(.reload)
                 buffer.removeFirst(5)
             } else {
                 buffer.removeFirst(1)
@@ -204,7 +238,7 @@ final class ScreenKeyParentChannel {
         if buffer.firstIndex(of: 0x1E) == nil {
             buffer.removeAll(keepingCapacity: false)
         }
-        return latest
+        return events
     }
 }
 
@@ -295,9 +329,24 @@ enum ScreenKeyPreferences {
     }
 
     private static func synchronizeAndNotify(_ signal: ScreenKeySyncSignal) {
-        CFPreferencesAppSynchronize(kCFPreferencesCurrentApplication)
-        ScreenKeySyncWriter.notifyParent(signal)
-        notifyChanged()
+        switch signal {
+        case .disabled:
+            // Fail-closed: deliver disable signal before potentially blocking CFPreferences sync,
+            // then send commit confirmation once cfprefsd reflects the disabled state.
+            _ = ScreenKeySyncWriter.notifyParent(.disabled)
+            CFPreferencesAppSynchronize(kCFPreferencesCurrentApplication)
+            _ = ScreenKeySyncWriter.notifyParent(.disableCommitted)
+            notifyChanged()
+        case .disableCommitted:
+            CFPreferencesAppSynchronize(kCFPreferencesCurrentApplication)
+            _ = ScreenKeySyncWriter.notifyParent(.disableCommitted)
+            notifyChanged()
+        case .reload:
+            // Flush updated preferences to cfprefsd before notifying parent to reload/enable.
+            CFPreferencesAppSynchronize(kCFPreferencesCurrentApplication)
+            _ = ScreenKeySyncWriter.notifyParent(.reload)
+            notifyChanged()
+        }
     }
 
     static func notifyChanged() {
@@ -330,6 +379,7 @@ final class ScreenKeyDisplay: NSObject {
     private var chordDisplayed = false
     private var pendingEnabledNotice = false
     private var stopped = false
+    private var disabledLatch = false
     private var previousSecureInput = IsSecureEventInputEnabled()
     private var cachedEnabled = false
     private var cachedMode = ScreenKeyPreferences.mode
@@ -337,12 +387,13 @@ final class ScreenKeyDisplay: NSObject {
     private var cachedAppearance = ScreenKeyPreferences.appearance
 
     var onStatusChange: (() -> Void)?
-    var isEnabled: Bool { ScreenKeyPreferences.enabled }
+    var isEnabled: Bool { !disabledLatch && ScreenKeyPreferences.enabled }
     var permission: ScreenKeyPermission { ScreenKeyPermission.current }
     var isCapturing: Bool { tap.map(CFMachPortIsValid) ?? false }
 
     func start() {
         stopped = false
+        disabledLatch = false
         shortcut.onToggle = { [weak self] in self?.toggle() }
         ScreenKeyKeyLabels.startObservingKeyboardLayout()
         DistributedNotificationCenter.default().addObserver(self, selector: #selector(reload),
@@ -370,8 +421,11 @@ final class ScreenKeyDisplay: NSObject {
     }
 
     func attachSettingsChannel(_ readHandle: FileHandle) {
-        parentChannel.attach(handle: readHandle) { [weak self] signal in
-            self?.handleSyncSignal(signal)
+        let attached = parentChannel.attach(handle: readHandle) { [weak self] events in
+            self?.handleChannelEvents(events)
+        }
+        if !attached {
+            failClosedFromChannelError()
         }
     }
 
@@ -379,43 +433,107 @@ final class ScreenKeyDisplay: NSObject {
         parentChannel.close()
     }
 
-    private func handleSyncSignal(_ signal: ScreenKeySyncSignal) {
+    private func handleChannelEvents(_ events: [ScreenKeyChannelEvent]) {
         guard !stopped else { return }
-        switch signal {
-        case .disabled:
-            cachedEnabled = false
-            previousPermission = ScreenKeyPermission.current
-            previousSecureInput = IsSecureEventInputEnabled()
-            stopPermissionTimer()
-            shortcut.refresh()
-            removeTap()
-            clearTransientState()
-            overlay.clear()
-            publishStatus()
-        case .reload:
+        if applyChannelEvents(events) {
             reload()
         }
     }
 
+    @discardableResult
+    private func applyChannelEvents(_ events: [ScreenKeyChannelEvent]) -> Bool {
+        var needsReload = false
+        for event in events {
+            switch event {
+            case .disabled:
+                disabledLatch = true
+                needsReload = false
+                forceTeardown(detachShortcut: true)
+            case .disableCommitted:
+                needsReload = false
+                let state = ScreenKeyPreferences.authoritativeState()
+                if !state.enabled {
+                    disabledLatch = false
+                    shortcut.refresh()
+                    forceTeardown(detachShortcut: !state.hasToggleShortcut)
+                } else {
+                    disabledLatch = true
+                    forceTeardown(detachShortcut: true)
+                }
+            case .reload:
+                disabledLatch = false
+                needsReload = true
+            case .channelError:
+                needsReload = false
+                failClosedFromChannelError()
+            }
+        }
+        return needsReload
+    }
+
+    private func forceTeardown(detachShortcut: Bool) {
+        cachedEnabled = false
+        previousPermission = ScreenKeyPermission.current
+        previousSecureInput = IsSecureEventInputEnabled()
+        stopPermissionTimer()
+        if detachShortcut {
+            shortcut.detach()
+        }
+        removeTap()
+        clearTransientState()
+        overlay.clear()
+        publishStatus()
+    }
+
+    private func failClosedFromChannelError() {
+        disabledLatch = true
+        forceTeardown(detachShortcut: true)
+    }
+
     func toggle() {
-        guard ScreenKeyPreferences.hasToggleShortcut else {
+        let state = ScreenKeyPreferences.authoritativeState()
+        guard state.hasToggleShortcut else {
+            disabledLatch = true
             pendingEnabledNotice = false
+            forceTeardown(detachShortcut: true)
             ScreenKeyPreferences.setEnabled(false, requestPermission: false)
-            reload()
+            if !ScreenKeyPreferences.authoritativeState().enabled {
+                disabledLatch = false
+            }
             return
         }
-        let next = !ScreenKeyPreferences.enabled
-        pendingEnabledNotice = next
-        ScreenKeyPreferences.setEnabled(next)
+        let next = !(state.enabled && !disabledLatch)
+        if !next {
+            disabledLatch = true
+            pendingEnabledNotice = false
+            forceTeardown(detachShortcut: false)
+            ScreenKeyPreferences.setEnabled(false)
+            if !ScreenKeyPreferences.authoritativeState().enabled {
+                disabledLatch = false
+            }
+            return
+        }
+        disabledLatch = false
+        pendingEnabledNotice = true
+        ScreenKeyPreferences.setEnabled(true)
         reload()
     }
 
     @objc func reload() {
         guard !stopped else { return }
+        let channelEvents = parentChannel.drainEvents()
+        if !channelEvents.isEmpty {
+            _ = applyChannelEvents(channelEvents)
+        }
+        if disabledLatch {
+            forceTeardown(detachShortcut: true)
+            return
+        }
         let showEnabledNotice = pendingEnabledNotice
         pendingEnabledNotice = false
         shortcut.refresh()
-        cachedEnabled = ScreenKeyPreferences.enabled
+        let state = ScreenKeyPreferences.authoritativeState()
+        cachedEnabled = state.enabled
         cachedMode = ScreenKeyPreferences.mode
         cachedMouseClicks = ScreenKeyPreferences.mouseClicks
         cachedAppearance = ScreenKeyPreferences.appearance
@@ -423,11 +541,7 @@ final class ScreenKeyDisplay: NSObject {
         previousSecureInput = IsSecureEventInputEnabled()
 
         guard cachedEnabled else {
-            stopPermissionTimer()
-            removeTap()
-            clearTransientState()
-            overlay.clear()
-            publishStatus()
+            forceTeardown(detachShortcut: !state.hasToggleShortcut)
             return
         }
         startPermissionTimerIfNeeded()
@@ -448,7 +562,6 @@ final class ScreenKeyDisplay: NSObject {
             overlay.showEnabledNotice("按键屏幕显示开启", appearance: cachedAppearance)
         } else {
             overlay.configure(cachedAppearance)
-            if cachedAppearance.visualizer == .svelte { overlay.showSvelteIfNeeded() }
         }
         publishStatus()
     }
@@ -468,10 +581,10 @@ final class ScreenKeyDisplay: NSObject {
 
     private func startPermissionTimerIfNeeded() {
         guard permissionTimer == nil else { return }
-        let timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+        let timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
             self?.refreshPermissionState()
         }
-        timer.tolerance = 0.3
+        timer.tolerance = 0.05
         permissionTimer = timer
     }
 
@@ -483,8 +596,8 @@ final class ScreenKeyDisplay: NSObject {
     private func refreshPermissionState() {
         let current = ScreenKeyPermission.current
         let secure = IsSecureEventInputEnabled()
-        let enabledNow = ScreenKeyPreferences.enabled
-        if current != previousPermission || secure != previousSecureInput || enabledNow != cachedEnabled {
+        let enabledNow = !disabledLatch && ScreenKeyPreferences.enabled
+        if disabledLatch || current != previousPermission || secure != previousSecureInput || enabledNow != cachedEnabled {
             previousPermission = current
             previousSecureInput = secure
             reload()
@@ -535,16 +648,25 @@ final class ScreenKeyDisplay: NSObject {
     }
 
     private func receive(_ type: CGEventType, _ event: CGEvent) {
-        let channelSignal = parentChannel.drainLatestSignal()
+        let channelEvents = parentChannel.drainEvents()
+        let needsAsyncReload = !channelEvents.isEmpty && applyChannelEvents(channelEvents)
+        if disabledLatch {
+            if tap != nil {
+                forceTeardown(detachShortcut: true)
+            } else {
+                overlay.clear()
+                clearTransientState()
+            }
+            return
+        }
         let state = ScreenKeyPreferences.authoritativeState()
-        let enabledNow = channelSignal != .disabled && state.enabled
         let permission = ScreenKeyPermission.current
         let secureInput = IsSecureEventInputEnabled()
-        guard enabledNow, permission == .granted, !secureInput else {
-            cachedEnabled = enabledNow
+        guard state.enabled, permission == .granted, !secureInput else {
+            cachedEnabled = state.enabled
             previousPermission = permission
             previousSecureInput = secureInput
-            if !enabledNow {
+            if !state.enabled {
                 stopPermissionTimer()
                 if !state.hasToggleShortcut {
                     shortcut.detach()
@@ -556,7 +678,7 @@ final class ScreenKeyDisplay: NSObject {
             publishStatus()
             return
         }
-        if channelSignal == .reload {
+        if needsAsyncReload {
             cachedMode = ScreenKeyPreferences.mode
             cachedMouseClicks = ScreenKeyPreferences.mouseClicks
             cachedAppearance = ScreenKeyPreferences.appearance

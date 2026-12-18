@@ -160,7 +160,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuD
             return
         }
         screenKeyMenuItem.isEnabled = true
-        screenKeyMenuItem.state = ScreenKeyPreferences.enabled ? .on : .off
+        screenKeyMenuItem.state = (screenKey?.isEnabled ?? ScreenKeyPreferences.enabled) ? .on : .off
     }
 
     private func applyUpdateMenu(_ release: UpdateRelease?) {
