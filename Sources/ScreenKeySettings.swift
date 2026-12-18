@@ -1,0 +1,352 @@
+/**
+ * [INPUT]: ScreenKeyPreferences、Input Monitoring 状态与 AppKit 原生控件
+ * [OUTPUT]: 可嵌入任意设置导航的独立 ScreenKeySettingsView，配置开关、筛选、外观和切换热键
+ * [POS]: 不拥有主窗口、导航或全局布局；父级只需按 preferredHeight 放置此内容视图
+ * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
+ */
+import AppKit
+import Carbon
+
+final class ScreenKeySettingsView: NSView {
+    static let preferredHeight: CGFloat = 400
+
+    private let enableSwitch = NSSwitch()
+    private let permissionStatus = NSTextField(labelWithString: "")
+    private let permissionButton = NSButton(title: "打开输入监控设置", target: nil, action: nil)
+    private let modePopup = NSPopUpButton(frame: .zero, pullsDown: false)
+    private let visualizerPopup = NSPopUpButton(frame: .zero, pullsDown: false)
+    private let fontSlider = NSSlider(value: 34, minValue: 20, maxValue: 72, target: nil, action: nil)
+    private let fontValue = NSTextField(labelWithString: "34 pt")
+    private let mouseSwitch = NSSwitch()
+    private let bezelSwitch = NSSwitch()
+    private let textColorWell = NSColorWell()
+    private let bezelColorWell = NSColorWell()
+    private let lingerSlider = NSSlider(value: 1.2, minValue: 0.2, maxValue: 3, target: nil, action: nil)
+    private let lingerValue = NSTextField(labelWithString: "1.2 秒")
+    private let fadeSlider = NSSlider(value: 0.35, minValue: 0.1, maxValue: 2, target: nil, action: nil)
+    private let fadeValue = NSTextField(labelWithString: "0.4 秒")
+    private let shortcutModifiers = NSPopUpButton(frame: .zero, pullsDown: false)
+    private let shortcutKey = NSPopUpButton(frame: .zero, pullsDown: false)
+    private let message = NSTextField(labelWithString: "")
+    private var permissionTimer: Timer?
+
+    override var isFlipped: Bool { true }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        configure()
+        refresh()
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    deinit {
+        permissionTimer?.invalidate()
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        permissionTimer?.invalidate()
+        guard window != nil else { return }
+        permissionTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.refreshPermission() }
+    }
+
+    func refresh() {
+        enableSwitch.state = ScreenKeyPreferences.enabled ? .on : .off
+        mouseSwitch.state = ScreenKeyPreferences.mouseClicks ? .on : .off
+        bezelSwitch.state = ScreenKeyPreferences.bezelEnabled ? .on : .off
+        if let item = modePopup.itemArray.first(where: { $0.representedObject as? String == ScreenKeyPreferences.mode.rawValue }) {
+            modePopup.select(item)
+        }
+        if let item = visualizerPopup.itemArray.first(where: { $0.representedObject as? String == ScreenKeyPreferences.visualizer.rawValue }) {
+            visualizerPopup.select(item)
+        }
+        fontSlider.doubleValue = Double(ScreenKeyPreferences.fontSize)
+        fontValue.stringValue = "\(Int(ScreenKeyPreferences.fontSize)) pt"
+        textColorWell.color = ScreenKeyPreferences.textColor
+        bezelColorWell.color = ScreenKeyPreferences.bezelColor
+        lingerSlider.doubleValue = ScreenKeyPreferences.linger
+        lingerValue.stringValue = String(format: "%.1f 秒", ScreenKeyPreferences.linger)
+        fadeSlider.doubleValue = ScreenKeyPreferences.fade
+        fadeValue.stringValue = String(format: "%.1f 秒", ScreenKeyPreferences.fade)
+        let shortcut = ScreenKeyPreferences.toggleShortcut()
+        if let item = shortcutModifiers.itemArray.first(where: { $0.representedObject as? UInt32 == shortcut.modifiers }) {
+            shortcutModifiers.select(item)
+        }
+        if let item = shortcutKey.itemArray.first(where: { $0.representedObject as? UInt32 == shortcut.key }) {
+            shortcutKey.select(item)
+        }
+        refreshPermission()
+    }
+
+    private func configure() {
+        let heading = label("按键显示", size: 15, weight: .semibold)
+        heading.frame = NSRect(x: 16, y: 0, width: 160, height: 22)
+        addSubview(heading)
+
+        let card = ScreenKeySettingsCard(frame: NSRect(x: 0, y: 32, width: bounds.width, height: bounds.height - 32))
+        card.wantsLayer = true
+        card.layer?.cornerRadius = 12
+        card.layer?.borderWidth = 1 / (window?.backingScaleFactor ?? 2)
+        card.layer?.borderColor = NSColor.separatorColor.cgColor
+        card.layer?.backgroundColor = NSColor.controlBackgroundColor.cgColor
+        addSubview(card)
+
+        enableSwitch.frame = NSRect(x: 16, y: 11, width: 40, height: 24)
+        enableSwitch.target = self
+        enableSwitch.action = #selector(changeEnabled)
+        enableSwitch.setAccessibilityLabel("启用屏幕按键显示")
+        card.addSubview(enableSwitch)
+        let enableLabel = label("启用屏幕键显示", size: 13, weight: .medium)
+        enableLabel.frame = NSRect(x: 64, y: 12, width: 190, height: 20)
+        card.addSubview(enableLabel)
+
+        permissionStatus.frame = NSRect(x: 16, y: 43, width: bounds.width - 178, height: 18)
+        permissionStatus.font = .systemFont(ofSize: 11)
+        permissionStatus.lineBreakMode = .byTruncatingTail
+        card.addSubview(permissionStatus)
+        permissionButton.bezelStyle = .rounded
+        permissionButton.controlSize = .small
+        permissionButton.frame = NSRect(x: bounds.width - 158, y: 39, width: 142, height: 26)
+        permissionButton.target = self
+        permissionButton.action = #selector(openPermissionSettings)
+        permissionButton.setAccessibilityLabel("打开输入监控系统设置")
+        card.addSubview(permissionButton)
+        divider(in: card, y: 74)
+
+        let modeTitle = label("显示哪些按键", size: 11, weight: .regular, secondary: true)
+        modeTitle.frame = NSRect(x: 16, y: 84, width: 190, height: 16)
+        card.addSubview(modeTitle)
+        configurePopup(modePopup, titles: ScreenKeyDisplayMode.allCases.map(\.title), values: ScreenKeyDisplayMode.allCases.map(\.rawValue))
+        modePopup.frame = NSRect(x: 16, y: 101, width: 224, height: 26)
+        modePopup.target = self
+        modePopup.action = #selector(changeDisplayMode)
+        modePopup.setAccessibilityLabel("按键显示筛选模式")
+        card.addSubview(modePopup)
+
+        let visualizerTitle = label("可视化样式", size: 11, weight: .regular, secondary: true)
+        visualizerTitle.frame = NSRect(x: 260, y: 84, width: 180, height: 16)
+        card.addSubview(visualizerTitle)
+        configurePopup(visualizerPopup, titles: ScreenKeyVisualizer.allCases.map(\.title), values: ScreenKeyVisualizer.allCases.map(\.rawValue))
+        visualizerPopup.frame = NSRect(x: 260, y: 101, width: 224, height: 26)
+        visualizerPopup.target = self
+        visualizerPopup.action = #selector(changeVisualizer)
+        visualizerPopup.setAccessibilityLabel("按键浮层样式")
+        card.addSubview(visualizerPopup)
+
+        let fontTitle = label("字体大小", size: 11, weight: .regular, secondary: true)
+        fontTitle.frame = NSRect(x: 16, y: 139, width: 90, height: 16)
+        card.addSubview(fontTitle)
+        fontSlider.frame = NSRect(x: 97, y: 133, width: 330, height: 24)
+        fontSlider.target = self
+        fontSlider.action = #selector(changeFont)
+        fontSlider.setAccessibilityLabel("浮层字体大小")
+        card.addSubview(fontSlider)
+        fontValue.frame = NSRect(x: 430, y: 137, width: 54, height: 18)
+        fontValue.alignment = .right
+        fontValue.font = .systemFont(ofSize: 11)
+        card.addSubview(fontValue)
+
+        mouseSwitch.frame = NSRect(x: 16, y: 169, width: 38, height: 22)
+        mouseSwitch.controlSize = .small
+        mouseSwitch.target = self
+        mouseSwitch.action = #selector(changeMouse)
+        mouseSwitch.setAccessibilityLabel("显示鼠标点击")
+        card.addSubview(mouseSwitch)
+        let mouseLabel = label("显示鼠标点击", size: 12)
+        mouseLabel.frame = NSRect(x: 58, y: 170, width: 150, height: 20)
+        card.addSubview(mouseLabel)
+        bezelSwitch.frame = NSRect(x: 260, y: 169, width: 38, height: 22)
+        bezelSwitch.controlSize = .small
+        bezelSwitch.target = self
+        bezelSwitch.action = #selector(changeBezel)
+        bezelSwitch.setAccessibilityLabel("显示浮层背景")
+        card.addSubview(bezelSwitch)
+        let bezelLabel = label("显示浮层背景", size: 12)
+        bezelLabel.frame = NSRect(x: 302, y: 170, width: 160, height: 20)
+        card.addSubview(bezelLabel)
+
+        let textLabel = label("文字颜色", size: 11, weight: .regular, secondary: true)
+        textLabel.frame = NSRect(x: 16, y: 207, width: 86, height: 18)
+        card.addSubview(textLabel)
+        textColorWell.frame = NSRect(x: 94, y: 201, width: 52, height: 28)
+        textColorWell.target = self
+        textColorWell.action = #selector(changeTextColor)
+        textColorWell.setAccessibilityLabel("按键文字颜色")
+        card.addSubview(textColorWell)
+        let bezelColorLabel = label("背景颜色", size: 11, weight: .regular, secondary: true)
+        bezelColorLabel.frame = NSRect(x: 260, y: 207, width: 86, height: 18)
+        card.addSubview(bezelColorLabel)
+        bezelColorWell.frame = NSRect(x: 338, y: 201, width: 52, height: 28)
+        bezelColorWell.target = self
+        bezelColorWell.action = #selector(changeBezelColor)
+        bezelColorWell.setAccessibilityLabel("浮层背景颜色")
+        card.addSubview(bezelColorWell)
+
+        divider(in: card, y: 238)
+        let lingerTitle = label("停留", size: 11, weight: .regular, secondary: true)
+        lingerTitle.frame = NSRect(x: 16, y: 251, width: 46, height: 18)
+        card.addSubview(lingerTitle)
+        lingerSlider.frame = NSRect(x: 58, y: 246, width: 367, height: 24)
+        lingerSlider.target = self
+        lingerSlider.action = #selector(changeLinger)
+        lingerSlider.setAccessibilityLabel("按键停留时间")
+        card.addSubview(lingerSlider)
+        lingerValue.frame = NSRect(x: 430, y: 251, width: 54, height: 18)
+        lingerValue.alignment = .right
+        lingerValue.font = .systemFont(ofSize: 11)
+        card.addSubview(lingerValue)
+
+        let fadeTitle = label("淡出", size: 11, weight: .regular, secondary: true)
+        fadeTitle.frame = NSRect(x: 16, y: 285, width: 46, height: 18)
+        card.addSubview(fadeTitle)
+        fadeSlider.frame = NSRect(x: 58, y: 280, width: 367, height: 24)
+        fadeSlider.target = self
+        fadeSlider.action = #selector(changeFade)
+        fadeSlider.setAccessibilityLabel("按键淡出时间")
+        card.addSubview(fadeSlider)
+        fadeValue.frame = NSRect(x: 430, y: 285, width: 54, height: 18)
+        fadeValue.alignment = .right
+        fadeValue.font = .systemFont(ofSize: 11)
+        card.addSubview(fadeValue)
+
+        let shortcutTitle = label("全局切换", size: 11, weight: .regular, secondary: true)
+        shortcutTitle.frame = NSRect(x: 16, y: 324, width: 70, height: 18)
+        card.addSubview(shortcutTitle)
+        let modifierChoices: [(String, UInt32)] = [
+            ("⌃", UInt32(controlKey)), ("⌥", UInt32(optionKey)), ("⌘", UInt32(cmdKey)),
+            ("⌃⌥", UInt32(controlKey | optionKey)), ("⌃⌘", UInt32(controlKey | cmdKey)),
+            ("⌥⌘", UInt32(optionKey | cmdKey)), ("⌃⌥⌘", UInt32(controlKey | optionKey | cmdKey)),
+            ("⇧⌃", UInt32(shiftKey | controlKey)), ("⇧⌥", UInt32(shiftKey | optionKey)),
+            ("⇧⌘", UInt32(shiftKey | cmdKey)), ("⇧⌃⌥", UInt32(shiftKey | controlKey | optionKey)),
+            ("⇧⌃⌘", UInt32(shiftKey | controlKey | cmdKey)), ("⇧⌥⌘", UInt32(shiftKey | optionKey | cmdKey)),
+            ("⇧⌃⌥⌘", UInt32(shiftKey | controlKey | optionKey | cmdKey))
+        ]
+        for (title, modifiers) in modifierChoices {
+            shortcutModifiers.addItem(withTitle: title)
+            shortcutModifiers.lastItem?.representedObject = modifiers
+        }
+        for (code, title) in ScreenKeyKeyLabels.shortcutKeys {
+            shortcutKey.addItem(withTitle: title)
+            shortcutKey.lastItem?.representedObject = code
+        }
+        shortcutModifiers.frame = NSRect(x: 88, y: 320, width: 126, height: 26)
+        shortcutModifiers.target = self
+        shortcutModifiers.action = #selector(changeToggleShortcut)
+        shortcutModifiers.setAccessibilityLabel("全局切换快捷键的修饰键")
+        card.addSubview(shortcutModifiers)
+        shortcutKey.frame = NSRect(x: 222, y: 320, width: 82, height: 26)
+        shortcutKey.target = self
+        shortcutKey.action = #selector(changeToggleShortcut)
+        shortcutKey.setAccessibilityLabel("全局切换快捷键的按键")
+        card.addSubview(shortcutKey)
+        let shortcutHelp = label("只保存所选组合", size: 11, weight: .regular, secondary: true)
+        shortcutHelp.frame = NSRect(x: 314, y: 324, width: 160, height: 18)
+        card.addSubview(shortcutHelp)
+        message.frame = NSRect(x: 16, y: 350, width: bounds.width - 32, height: 16)
+        message.font = .systemFont(ofSize: 10)
+        message.textColor = .secondaryLabelColor
+        message.lineBreakMode = .byTruncatingTail
+        card.addSubview(message)
+    }
+
+    private func refreshPermission() {
+        let permission = ScreenKeyPermission.current
+        if IsSecureEventInputEnabled() {
+            permissionStatus.stringValue = "安全输入期间自动暂停监听并清空浮层。"
+            permissionStatus.textColor = .systemOrange
+        } else if permission == .granted {
+            permissionStatus.stringValue = ScreenKeyPreferences.enabled
+                ? "输入监控已授权，启用后仅在屏幕短暂显示按键。"
+                : "输入监控已授权。关闭功能时不会监听按键。"
+            permissionStatus.textColor = .systemGreen
+        } else {
+            permissionStatus.stringValue = "输入监控\(permission.title)。只有启用并授权后才会监听。"
+            permissionStatus.textColor = permission == .denied ? .systemOrange : .secondaryLabelColor
+        }
+        permissionButton.title = permission == .granted ? "打开输入监控设置" : "请求 / 管理授权"
+        permissionButton.isEnabled = true
+    }
+
+    private func divider(in view: NSView, y: CGFloat) {
+        let line = NSBox(frame: NSRect(x: 16, y: y, width: bounds.width - 32, height: 1))
+        line.boxType = .separator
+        view.addSubview(line)
+    }
+
+    private func label(_ value: String, size: CGFloat, weight: NSFont.Weight = .medium, secondary: Bool = false) -> NSTextField {
+        let field = NSTextField(labelWithString: value)
+        field.font = .systemFont(ofSize: size, weight: weight)
+        field.textColor = secondary ? .secondaryLabelColor : .labelColor
+        return field
+    }
+
+    private func configurePopup(_ popup: NSPopUpButton, titles: [String], values: [String]) {
+        for (title, value) in zip(titles, values) {
+            popup.addItem(withTitle: title)
+            popup.lastItem?.representedObject = value
+        }
+    }
+
+    @objc private func changeEnabled() {
+        ScreenKeyPreferences.setEnabled(enableSwitch.state == .on)
+        refreshPermission()
+    }
+
+    @objc private func openPermissionSettings() {
+        if ScreenKeyPermission.current != .unknown {
+            ScreenKeyPermission.openSettings()
+        } else {
+            ScreenKeyPermission.request()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
+                guard let self else { return }
+                self.refreshPermission()
+                if ScreenKeyPermission.current != .granted { ScreenKeyPermission.openSettings() }
+            }
+        }
+    }
+
+    @objc private func changeDisplayMode() {
+        guard let value = modePopup.selectedItem?.representedObject as? String else { return }
+        ScreenKeyPreferences.set(value, for: "mode")
+    }
+
+    @objc private func changeVisualizer() {
+        guard let value = visualizerPopup.selectedItem?.representedObject as? String else { return }
+        ScreenKeyPreferences.set(value, for: "visualizer")
+    }
+
+    @objc private func changeFont() {
+        let value = fontSlider.doubleValue
+        ScreenKeyPreferences.set(value, for: "fontSize")
+        fontValue.stringValue = "\(Int(value)) pt"
+    }
+
+    @objc private func changeMouse() { ScreenKeyPreferences.set(mouseSwitch.state == .on, for: "mouseClicks") }
+    @objc private func changeBezel() { ScreenKeyPreferences.set(bezelSwitch.state == .on, for: "bezelEnabled") }
+    @objc private func changeTextColor() { ScreenKeyPreferences.saveColor(textColorWell.color, for: "textColor") }
+    @objc private func changeBezelColor() { ScreenKeyPreferences.saveColor(bezelColorWell.color, for: "bezelColor") }
+
+    @objc private func changeLinger() {
+        let value = lingerSlider.doubleValue
+        ScreenKeyPreferences.set(value, for: "linger")
+        lingerValue.stringValue = String(format: "%.1f 秒", value)
+    }
+
+    @objc private func changeFade() {
+        let value = fadeSlider.doubleValue
+        ScreenKeyPreferences.set(value, for: "fade")
+        fadeValue.stringValue = String(format: "%.1f 秒", value)
+    }
+
+    @objc private func changeToggleShortcut() {
+        guard let key = shortcutKey.selectedItem?.representedObject as? UInt32,
+              let modifiers = shortcutModifiers.selectedItem?.representedObject as? UInt32 else { return }
+        ScreenKeyPreferences.saveToggleShortcut(key: key, modifiers: modifiers)
+        message.stringValue = "全局切换快捷键已保存；只保留所选键位与修饰键。"
+    }
+}
+
+private final class ScreenKeySettingsCard: NSView {
+    override var isFlipped: Bool { true }
+}

@@ -1,7 +1,7 @@
 /**
- * [INPUT]: FocusMark、用户应用清单、ChatApp 聚焦能力、KeyboardEngine、Updater、UpdateSwapper 和 SettingsController
- * [OUTPUT]: 菜单栏左键打开启动器，右键直达设置与检查更新，后台单次重调度静默检查，支持 --update-helper 原子替换与启动确认
- * [POS]: 两进程交接 Carbon 热键并严格核验父进程身份，键盘增强始终由菜单栏进程持有，退出时恢复映射
+ * [INPUT]: FocusMark、用户应用清单、ChatApp 聚焦能力、KeyboardEngine、ScreenKeyDisplay、Updater、UpdateSwapper 和 SettingsController
+ * [OUTPUT]: 菜单栏控制启动器与按键浮层，右键直达设置和更新；按需启动安全更新 helper
+ * [POS]: 按键显示与键盘增强由菜单栏进程分别持有，设置子进程通过共享偏好和分布式通知交接配置
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
 import AppKit
@@ -30,6 +30,8 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var panel: Process?
     private var control: FileHandle?
     private var updateMenuItem: NSMenuItem?
+    private var screenKeyMenuItem: NSMenuItem?
+    private var screenKey: ScreenKeyDisplay?
     var item: NSStatusItem!
     private var window: NSWindow?
     let menu = NSMenu()
@@ -54,6 +56,9 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         keyboard = KeyboardEngine()
         keyboard?.start()
+        screenKey = ScreenKeyDisplay()
+        screenKey?.onStatusChange = { [weak self] in self?.refreshScreenKeyMenu() }
+        screenKey?.start()
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         item.button?.image = FocusMark.image
         item.button?.toolTip = "FocusKey"
@@ -61,6 +66,10 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         item.button?.action = #selector(statusClick)
         item.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
         menu.addItem(withTitle: "FocusKey 设置…", action: #selector(openSettings), keyEquivalent: ",").target = self
+        let screenKeyItem = menu.addItem(withTitle: "屏幕键显示", action: #selector(toggleScreenKey), keyEquivalent: "")
+        screenKeyItem.target = self
+        screenKeyMenuItem = screenKeyItem
+        refreshScreenKeyMenu()
         let updateItem = menu.addItem(withTitle: "检查更新…", action: #selector(checkUpdates), keyEquivalent: "")
         updateItem.target = self
         updateMenuItem = updateItem
@@ -104,6 +113,25 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     @objc private func refreshUpdateMenu() {
         applyUpdateMenu(Updater.cachedRelease)
+    }
+
+    @objc private func toggleScreenKey() {
+        screenKey?.toggle()
+        refreshScreenKeyMenu()
+    }
+
+    private func refreshScreenKeyMenu() {
+        guard let screenKeyMenuItem else { return }
+        screenKeyMenuItem.state = ScreenKeyPreferences.enabled ? .on : .off
+        if ScreenKeyPreferences.enabled, screenKey?.permission != .granted {
+            screenKeyMenuItem.title = "屏幕键显示（等待输入监控授权）"
+        } else if ScreenKeyPreferences.enabled, screenKey?.isCapturing == true {
+            screenKeyMenuItem.title = "屏幕键显示（已开启）"
+        } else if ScreenKeyPreferences.enabled {
+            screenKeyMenuItem.title = "屏幕键显示（暂未监听）"
+        } else {
+            screenKeyMenuItem.title = "屏幕键显示"
+        }
     }
 
     private func applyUpdateMenu(_ release: UpdateRelease?) {
@@ -164,6 +192,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         Updater.stopBackgroundChecks()
+        screenKey?.stop()
         keyboard?.stop()
         try? control?.close()
     }
