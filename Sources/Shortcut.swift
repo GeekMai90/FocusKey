@@ -1,6 +1,6 @@
 /**
- * [INPUT]: ChatApp 应用标识与默认组合键、Carbon 热键事件和设置窗口的本地按键事件
- * [OUTPUT]: 按应用保存热键，回调通知设置行刷新与应用切换
+ * [INPUT]: 应用 bundle ID、已有绑定、Carbon 热键事件和设置窗口的本地按键事件
+ * [OUTPUT]: 首次录制后启用，移除应用时释放热键并清除绑定
  * [POS]: 按应用保存组合，进程交接时先移除 Carbon 回调，避免悬空指针与重复注册
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
@@ -11,13 +11,6 @@ final class Shortcut {
     var changed: (() -> Void)?
     var label: String
 
-    private static func defaultKey(for app: ChatApp) -> (code: Int, label: String) {
-        switch app {
-        case .chatGPT: return (kVK_ANSI_J, "⌃⌥⌘J")
-        case .doubao: return (kVK_ANSI_G, "⌃⌥⌘G")
-        case .weChat: return (kVK_ANSI_W, "⌃⌥⌘W")
-        }
-    }
     var recording = false { didSet { if oldValue != recording { changed?() } } }
     var error = "" { didSet { changed?() } }
     private static weak var recorder: Shortcut?
@@ -32,16 +25,13 @@ final class Shortcut {
     private var key: UInt32
     private var mods: UInt32
 
-    init(_ target: ChatApp) {
-        let bundle = target.rawValue
+    init(id bundle: String) {
         storage = "shortcut." + bundle
         let defaults = UserDefaults.standard
-        let saved = defaults.dictionary(forKey: storage) ??
-            (target == .chatGPT ? defaults.dictionary(forKey: "binding") : nil)
-        let initial = Self.defaultKey(for: target)
-        key = saved?["key"] as? UInt32 ?? UInt32(initial.code)
-        mods = saved?["mods"] as? UInt32 ?? UInt32(controlKey | optionKey | cmdKey)
-        label = saved?["label"] as? String ?? initial.label
+        let saved = defaults.dictionary(forKey: storage)
+        key = saved?["key"] as? UInt32 ?? 0
+        mods = saved?["mods"] as? UInt32 ?? 0
+        label = saved?["label"] as? String ?? ""
         var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
         let status = InstallEventHandler(GetApplicationEventTarget(), { _, event, context in
             guard let context else { return OSStatus(eventNotHandledErr) }
@@ -61,7 +51,7 @@ final class Shortcut {
             return noErr
         }, 1, &spec, Unmanaged.passUnretained(self).toOpaque(), &handler)
         guard status == noErr else { error = "快捷键服务启动失败（\(status)）"; return }
-        if saved?["enabled"] as? Bool ?? true {
+        if !label.isEmpty, saved?["enabled"] as? Bool ?? true {
             bind(key, mods, label, persist: false)
         }
     }
@@ -74,6 +64,11 @@ final class Shortcut {
         handler = nil
     }
 
+    func remove() {
+        detach()
+        UserDefaults.standard.removeObject(forKey: storage)
+    }
+
     private func save() {
         defer { changed?() }
         UserDefaults.standard.set(["key":key, "mods":mods, "label":label, "enabled":enabled], forKey:storage)
@@ -83,6 +78,7 @@ final class Shortcut {
         stop()
         guard value != enabled, handler != nil else { return }
         if value {
+            guard !label.isEmpty else { return }
             bind(key, mods, label)
         } else {
             if let hotKey, UnregisterEventHotKey(hotKey) != noErr {
@@ -147,7 +143,7 @@ final class Shortcut {
             let code = UInt32(event.keyCode)
             let modifiers = UInt32(active.reduce(0) { $0 | $1.1 })
             let name = active.map { $0.2 }.joined() + key
-            if self.enabled {
+            if self.enabled || self.label.isEmpty {
                 self.bind(code, modifiers, name)
             } else {
                 self.key = code

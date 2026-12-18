@@ -1,11 +1,13 @@
 # Sources/
 > L2 | 父级: [../AGENTS.md](../AGENTS.md)
 > 成员清单
-> FocusKey.swift: 菜单栏进程打开设置前释放热键，由 --settings-window 子进程接管。管道传递重复打开请求，断开时子进程退出。子进程结束或启动失败后主进程重新读取配置并注册热键。
-> SettingsController.swift: 按应用装配控件和图标，绘制键帽并按事件更新对应行，窗口关闭时一并释放。
-> SystemOptions.swift: 展示辅助功能请求与授权状态，使用 SMAppService.mainApp 管理登录启动，回到前台时重新读取系统状态。
+> FocusKey.swift: AppEntry 一次性迁移旧应用、默认热键与聚焦偏好，空清单也持久化。菜单栏与 --settings-window 子进程交接热键，管道传递页面选择，子进程结束后重新加载清单。
+> SettingsController.swift: 启动器与设置页共用六行列表确定的窗口尺寸，切页只改变内容可见性，超过六行后滚动。表头与行共用快捷键、聚焦和启用列中心，仅支持聚焦的应用显示聚焦开关。移除确认后取消任务并释放绑定。
+> SystemOptions.swift: 设置页依次显示 SMAppService 登录项和 AX 授权状态。KeyboardOptions 保存四项偏好，通过分布式通知请求主进程刷新，仅异常时显示错误和重试入口。
+> KeyboardEngine.swift: 菜单栏进程在授权后默认拦截三组诊断快捷键，独立于 Hyper、轻按 Esc、Meh 和 Vim 导航开关。按键码配对释放，休眠或事件流中断后清空按压状态。
+> CapsMapping.swift: 通过 hidutil 临时将 Caps Lock 映射至菜单键，避免覆盖已有全局映射，在停用或正常退出时仅撤销自身条目。
 > FocusMark.swift: 用 AppKit 绘制四角和插入符，菜单栏自动适配背景。
-> Shortcut.swift: 按应用保存绑定和开关，启动时只读配置，录制时拦截跨行冲突，停用释放 Carbon 热键，设置窗口内录制新组合，注册成功才替换已有绑定。
-> Switcher.swift: ChatApp 集中定义 ChatGPT、豆包和微信标识与名称，管理激活、隐藏和停用或切换时取消聚焦请求。
+> Shortcut.swift: 按 bundle ID 保存绑定和开关，未设置时不占用热键，首次录制成功自动启用，停用保留绑定，移除时清除绑定和 Carbon 回调。
+> Switcher.swift: ChatApp 仅描述聚焦能力，所有应用统一激活与隐藏，匹配能力且启用聚焦才调用 Composer。
 > Composer.swift: 按应用区分输入框规则，排除内嵌网页，微信只匹配 chat_input_field，在后台通过辅助功能查找主输入框，验证焦点并返回诊断，不读取输入内容。
 > [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md

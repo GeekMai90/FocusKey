@@ -1,10 +1,12 @@
 /**
- * [INPUT]: FocusMark、ChatApp 和 SettingsController
- * [OUTPUT]: 常驻菜单栏与热键，按需装配含系统选项的应用列表
- * [POS]: 菜单栏进程与临时设置进程互斥持有热键，设置关闭后系统回收界面缓存
+ * [INPUT]: FocusMark、用户应用清单、ChatApp 聚焦能力、KeyboardEngine 和 SettingsController
+ * [OUTPUT]: 菜单栏左键打开启动器，右键设置直达独立设置页
+ * [POS]: 两进程交接 Carbon 热键，键盘增强始终由菜单栏进程持有，退出时恢复映射
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
 import AppKit
+import Carbon
+import OSLog
 
 @main
 struct FocusKey {
@@ -19,6 +21,7 @@ struct FocusKey {
 
 final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let settingsOnly = CommandLine.arguments.contains("--settings-window")
+    private var keyboard: KeyboardEngine?
     private var apps = [AppEntry]()
     private var panel: Process?
     private var control: FileHandle?
@@ -27,28 +30,34 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let menu = NSMenu()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        apps = ChatApp.allCases.map(AppEntry.init)
+        let trusted = AXIsProcessTrusted()
+        Logger(subsystem: "com.geekmai.focuskey", category: "Accessibility")
+            .notice("Window process=\(self.settingsOnly), AX trusted=\(trusted)")
+        apps = AppEntry.loadAll()
         if settingsOnly {
             FileHandle.standardInput.readabilityHandler = { [weak self] handle in
-                let closed = handle.availableData.isEmpty
-                if closed { handle.readabilityHandler = nil }
+                let page = handle.availableData.last
+                if page == nil { handle.readabilityHandler = nil }
                 DispatchQueue.main.async {
-                    if closed { NSApp.terminate(nil) } else { self?.presentWindow() }
+                    guard let page else { NSApp.terminate(nil); return }
+                    self?.presentWindow(settings: page == 2)
                 }
             }
-            presentWindow()
+            presentWindow(settings: CommandLine.arguments.contains("--system-options"))
             return
         }
+        keyboard = KeyboardEngine()
+        keyboard?.start()
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         item.button?.image = FocusMark.image
         item.button?.toolTip = "FocusKey"
         item.button?.target = self
         item.button?.action = #selector(statusClick)
         item.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
-        menu.addItem(withTitle:"FocusKey 设置…",action:#selector(show),keyEquivalent:",").target = self
+        menu.addItem(withTitle:"FocusKey 设置…",action:#selector(openSettings),keyEquivalent:",").target = self
         menu.addItem(.separator())
         menu.addItem(withTitle:"退出 FocusKey",action:#selector(NSApplication.terminate(_:)),keyEquivalent:"q")
-        if !AXIsProcessTrusted() || !UserDefaults.standard.bool(forKey: "introducedFocusMark") {
+        if !UserDefaults.standard.bool(forKey: "introducedFocusMark") {
             show()
             UserDefaults.standard.set(true, forKey: "introducedFocusMark")
         }
@@ -65,7 +74,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool { show(); return true }
     func windowDidBecomeKey(_ notification: Notification) { (window?.contentViewController as? SettingsController)?.refresh() }
-    func windowDidResignKey(_ notification: Notification) { apps.forEach { $0.shortcut.stop() } }
+    func windowDidResignKey(_ notification: Notification) { (window?.contentViewController as? SettingsController)?.stopRecording() }
     func windowWillClose(_ notification: Notification) {
         apps.forEach { $0.shortcut.stop() }
         window = nil
@@ -85,21 +94,26 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        keyboard?.stop()
         try? control?.close()
         if settingsOnly { UserDefaults.standard.synchronize() }
     }
 
     // --- 设置窗口只在用户打开期间占用图形资源 ---
-    @objc func show() {
-        if settingsOnly { presentWindow(); return }
+    @objc func show() { openWindow(settings: false) }
+    @objc private func openSettings() { openWindow(settings: true) }
+
+    private func openWindow(settings: Bool) {
+        if settingsOnly { presentWindow(settings: settings); return }
         if let panel {
-            if panel.isRunning { try? control?.write(contentsOf: Data([1])) }
+            if panel.isRunning { try? control?.write(contentsOf: Data([settings ? 2 : 1])) }
             return
         }
         guard let executable = Bundle.main.executableURL else { return }
         let child = Process()
         child.executableURL = executable
         child.arguments = ["--settings-window"]
+        if settings { child.arguments?.append("--system-options") }
         let pipe = Pipe()
         child.standardInput = pipe
         child.terminationHandler = { [weak self] _ in
@@ -122,14 +136,17 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         control = nil
         panel = nil
         UserDefaults.standard.synchronize()
-        apps = ChatApp.allCases.map(AppEntry.init)
+        apps = AppEntry.loadAll()
+        keyboard?.reload()
     }
 
-    private func presentWindow() {
+    private func presentWindow(settings: Bool) {
         let window = self.window ?? makeWindow()
         self.window = window
         NSApp.activate(ignoringOtherApps:true)
-        (window.contentViewController as? SettingsController)?.refresh()
+        if let controller = window.contentViewController as? SettingsController {
+            if settings { controller.showSettings() } else { controller.showLauncher() }
+        }
         if window.isMiniaturized { window.deminiaturize(nil) }
         window.makeKeyAndOrderFront(nil)
     }
@@ -141,11 +158,48 @@ struct AppEntry: Identifiable {
     let shortcut: Shortcut
     let switcher: Switcher
 
-    init(_ target: ChatApp) {
-        id = target.rawValue
-        name = target.name
-        switcher = Switcher(target)
-        shortcut = Shortcut(target)
+    init(bundleID: String, name: String, focus: Bool = false) {
+        id = bundleID
+        self.name = name
+        switcher = Switcher(bundleID: bundleID, focus: focus)
+        shortcut = Shortcut(id: bundleID)
         shortcut.trigger = { [weak switcher] in switcher?.toggle() }
+    }
+
+    static func loadAll() -> [AppEntry] {
+        let defaults = UserDefaults.standard
+        if defaults.object(forKey: "applications") == nil { migrate(defaults) }
+        var seen = Set<String>()
+        return (defaults.array(forKey: "applications") as? [[String: Any]] ?? []).compactMap { item in
+            guard let id = item["id"] as? String, let name = item["name"] as? String,
+                  seen.insert(id).inserted else { return nil }
+            return AppEntry(bundleID: id, name: name, focus: item["focus"] as? Bool ?? false)
+        }
+    }
+
+    static func save(_ apps: [AppEntry]) {
+        let values: [[String: Any]] = apps.map { ["id": $0.id, "name": $0.name, "focus": $0.switcher.focusEnabled] }
+        UserDefaults.standard.set(values, forKey: "applications")
+    }
+
+    // --- 仅升级时补齐旧版隐含的三行。空数组也是用户的有效选择。 ---
+    private static func migrate(_ defaults: UserDefaults) {
+        let old = defaults.persistentDomain(forName: Bundle.main.bundleIdentifier ?? "") ?? [:]
+        var items: [[String: Any]] = []
+        if old["introducedFocusMark"] != nil || old["binding"] != nil || old["customApplications"] != nil ||
+            old.keys.contains(where: { $0.hasPrefix("shortcut.") }) {
+            let legacy: [(ChatApp, Int, String)] = [(.chatGPT,kVK_ANSI_J,"⌃⌥⌘J"),(.doubao,kVK_ANSI_G,"⌃⌥⌘G"),(.weChat,kVK_ANSI_W,"⌃⌥⌘W")]
+            for (app, key, label) in legacy {
+                let storage = "shortcut." + app.rawValue
+                if old[storage] == nil {
+                    let binding = app == .chatGPT ? old["binding"] : nil
+                    defaults.set(binding ?? ["key":key, "mods":controlKey | optionKey | cmdKey, "label":label], forKey:storage)
+                }
+                items.append(["id":app.rawValue, "name":app.name, "focus":true])
+            }
+            items += old["customApplications"] as? [[String: Any]] ?? []
+        }
+        defaults.set(items, forKey: "applications")
+        defaults.synchronize()
     }
 }

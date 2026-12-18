@@ -1,14 +1,36 @@
 /**
- * [INPUT]: AppEntry 的热键、目标应用图标与 SystemOptions
- * [OUTPUT]: 设置窗口的三列应用表、冲突提示与系统选项
- * [POS]: 仅窗口打开时装配 AppKit 控件，按热键事件更新对应行
+ * [INPUT]: AppEntry 的热键、NSWorkspace 图标、SystemOptions 与 KeyboardOptions，依赖 NSOpenPanel 选择应用
+ * [OUTPUT]: 可增删的应用列表、Hyper/Meh 键帽、聚焦与启用开关列、键盘增强设置
+ * [POS]: 两页共用按六行列表确定的窗口尺寸，切页只切换内容，超出六行仅滚动列表
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
 import AppKit
+import UniformTypeIdentifiers
 
-class SettingsSurface: NSView {
+class TopDownView: NSView {
     override var isFlipped: Bool { true }
 
+    func divider(_ y: CGFloat, inset: CGFloat) {
+        let line = NSBox(frame: NSRect(x: inset, y: y, width: bounds.width - inset - 16, height: 1))
+        line.boxType = .separator
+        addSubview(line)
+    }
+}
+
+// --- 卡片描边固定在内容之上，不参与鼠标命中和滚动 ---
+private final class CardOutline: NSView {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    override func draw(_ dirtyRect: NSRect) {
+        let width = 1 / (window?.backingScaleFactor ?? 2)
+        let rect = bounds.insetBy(dx: width / 2, dy: width / 2)
+        let path = NSBezierPath(roundedRect: rect, xRadius: 12, yRadius: 12)
+        path.lineWidth = width
+        NSColor.separatorColor.setStroke()
+        path.stroke()
+    }
+}
+
+class SettingsSurface: TopDownView {
     func text(_ string: String, _ frame: NSRect, size: CGFloat = 13, secondary: Bool = false) -> NSTextField {
         let field = NSTextField(labelWithString: string)
         field.frame = frame
@@ -18,29 +40,42 @@ class SettingsSurface: NSView {
         return field
     }
 
-    func divider(_ y: CGFloat, inset: CGFloat) {
-        let line = NSBox(frame: NSRect(x: inset, y: y, width: bounds.width - inset - 16, height: 1))
-        line.boxType = .separator
-        addSubview(line)
-    }
-
     func styleCard() {
         wantsLayer = true
-        layer?.cornerRadius = 15
-        layer?.borderWidth = 0.5
+        layer?.cornerRadius = 12
+        layer?.masksToBounds = true
+        let outline = CardOutline(frame: bounds)
+        outline.autoresizingMask = [.width, .height]
+        outline.wantsLayer = true
+        addSubview(outline, positioned: .above, relativeTo: nil)
         updateLayer()
     }
 
     override var wantsUpdateLayer: Bool { true }
     override func updateLayer() {
         layer?.backgroundColor = NSColor.controlBackgroundColor.cgColor
-        layer?.borderColor = NSColor.separatorColor.cgColor
     }
 }
 
+// --- 表头和各行共用列中心，普通应用保留聚焦列的空间 ---
+private enum Columns {
+    static let width: CGFloat = 504
+    static let shortcut: CGFloat = 264
+    static let focus: CGFloat = 366
+    static let enabled: CGFloat = 432
+}
+
 final class SettingsController: NSViewController {
-    private let apps: [AppEntry]
-    private var options: SystemOptions!
+    private var apps: [AppEntry]
+    private let options = SystemOptions(frame: NSRect(x: 20, y: 54, width: Columns.width, height: 92))
+    private let keyboard = KeyboardOptions(frame: NSRect(x: 20, y: 168, width: Columns.width, height: 328))
+    private let launcherHeader = TopDownView(frame: NSRect(x: 20, y: 3, width: Columns.width, height: 48))
+    private let settingsHeader = TopDownView(frame: NSRect(x: 20, y: 3, width: Columns.width, height: 48))
+    private let list = SettingsSurface(frame: NSRect(x: 20, y: 54, width: Columns.width, height: 0))
+    private let root = TopDownView()
+    private let scroll = NSScrollView()
+    private let rows = TopDownView()
+    private let headerHeight: CGFloat = 38
     init(apps: [AppEntry]) {
         self.apps = apps
         super.init(nibName: nil, bundle: nil)
@@ -48,55 +83,220 @@ final class SettingsController: NSViewController {
     required init?(coder: NSCoder) { nil }
 
     override func loadView() {
-        let height = CGFloat(36 + apps.count * 60)
-        let root = NSView(frame: NSRect(x: 0, y: 0, width: 446, height: height + 128))
-        let list = SettingsSurface(frame: NSRect(x: 16, y: 120, width: 414, height: height))
-        list.styleCard()
-        for (title, x, width) in [("应用",16,50),("快捷键",204,132),("启用",352,46)] {
-            let field = list.text(title, NSRect(x:x,y:10,width:width,height:18), size:12, secondary:true)
-            if x != 16 { field.alignment = .center }
+        let heading = NSTextField(labelWithString: "应用快捷启动器")
+        heading.font = .systemFont(ofSize: 16, weight: .semibold)
+        heading.sizeToFit()
+        heading.setFrameOrigin(NSPoint(x: 0, y: 23 - round(heading.frame.height / 2)))
+        launcherHeader.addSubview(heading)
+        let add = NSButton(title: "添加应用", target: self, action: #selector(addApplication))
+        add.bezelStyle = .rounded
+        add.image = NSImage(systemSymbolName: "plus", accessibilityDescription: nil)
+        add.imagePosition = .imageLeading
+        add.attributedTitle = NSAttributedString(string: add.title, attributes: [
+            .font: NSFont.systemFont(ofSize: 13), .baselineOffset: 1.0,
+            .foregroundColor: NSColor.controlTextColor
+        ])
+        add.frame = NSRect(x: Columns.width - 100, y: 9, width: 100, height: 28)
+        launcherHeader.addSubview(add)
+        let settings = NSButton(image: NSImage(systemSymbolName: "gearshape", accessibilityDescription: "设置")!,
+                                target: self, action: #selector(showSettings))
+        settings.frame = NSRect(x: add.frame.minX - 42, y: 9, width: 32, height: 28)
+        settings.isBordered = false
+        settings.toolTip = "设置"
+        settings.keyEquivalent = ","
+        settings.keyEquivalentModifierMask = .command
+        launcherHeader.addSubview(settings)
+        root.addSubview(launcherHeader)
+
+        let back = NSButton(title: "返回", target: self, action: #selector(showLauncher))
+        back.image = NSImage(systemSymbolName: "chevron.left", accessibilityDescription: nil)
+        back.imagePosition = .imageLeading
+        back.isBordered = false
+        back.keyEquivalent = "\u{1b}"
+        back.keyEquivalentModifierMask = []
+        back.frame = NSRect(x: 0, y: 9, width: 54, height: 28)
+        settingsHeader.addSubview(back)
+        let title = NSTextField(labelWithString: "设置")
+        title.font = heading.font
+        title.sizeToFit()
+        title.setFrameOrigin(NSPoint(x: round((settingsHeader.bounds.width - title.frame.width) / 2), y: heading.frame.minY))
+        settingsHeader.addSubview(title)
+        root.addSubview(settingsHeader)
+
+        _ = list.text("应用", NSRect(x: 16, y: 11, width: 80, height: 18), size: 12, secondary: true)
+        for (title, center) in [("快捷键", Columns.shortcut), ("聚焦", Columns.focus), ("启用", Columns.enabled)] {
+            let field = list.text(title, NSRect(x: center - 30, y: 11, width: 60, height: 18), size: 12, secondary: true)
+            field.alignment = .center
+            if center == Columns.focus { field.toolTip = "呼出应用时自动聚焦输入框" }
         }
-        for (index, app) in apps.enumerated() {
-            let y = CGFloat(36 + 60 * index)
-            list.divider(y, inset:index == 0 ? 16 : 62)
-            let row = ApplicationRow(app:app, y:y)
-            row.beforeRecord = { [weak self] in
-                self?.apps.filter { $0.id != app.id }.forEach { $0.shortcut.stop() }
-            }
-            list.addSubview(row)
-        }
+        list.divider(headerHeight - 1, inset: 16)
+        scroll.drawsBackground = false
+        scroll.scrollerStyle = .overlay
+        scroll.autohidesScrollers = true
+        scroll.documentView = rows
+        list.addSubview(scroll)
         root.addSubview(list)
-        options = SystemOptions(frame: NSRect(x: 16, y: 16, width: 414, height: 92))
         options.configure()
         root.addSubview(options)
+        keyboard.configure()
+        root.addSubview(keyboard)
         view = root
+        rebuildRows()
+        list.styleCard()
+        root.setFrameSize(NSSize(width: list.frame.maxX + 20, height: list.frame.maxY + 20))
         preferredContentSize = root.frame.size
+        showLauncher()
     }
 
-    func refresh() { options?.refresh() }
+    func refresh() {
+        if isViewLoaded && !options.isHidden {
+            options.refresh()
+            keyboard.refresh()
+        }
+    }
+
+    func stopRecording() { apps.forEach { $0.shortcut.stop() } }
+
+    @objc func showSettings() {
+        stopRecording()
+        showPage(settings: true)
+        refresh()
+    }
+
+    @objc func showLauncher() { showPage(settings: false) }
+
+    private func showPage(settings: Bool) {
+        launcherHeader.isHidden = settings
+        list.isHidden = settings
+        settingsHeader.isHidden = !settings
+        options.isHidden = !settings
+        keyboard.isHidden = !settings
+    }
+
+    private func rebuildRows() {
+        rows.subviews.forEach { $0.removeFromSuperview() }
+        let visible = 6 * ApplicationRow.height
+        let height = max(visible, CGFloat(apps.count) * ApplicationRow.height)
+        list.frame.size.height = headerHeight + visible
+        scroll.frame = NSRect(x: 0, y: headerHeight, width: list.bounds.width, height: visible)
+        scroll.hasVerticalScroller = height > visible
+        rows.frame = NSRect(x: 0, y: 0, width: list.bounds.width, height: height)
+        if apps.isEmpty {
+            let empty = NSTextField(labelWithString: "点击右上角「添加应用」设置第一个快捷键")
+            empty.textColor = .secondaryLabelColor
+            empty.alignment = .center
+            empty.frame = NSRect(x: 0, y: height / 2 - 10, width: rows.bounds.width, height: 20)
+            rows.addSubview(empty)
+        }
+        for (index, app) in apps.enumerated() {
+            let y = CGFloat(index) * ApplicationRow.height
+            if index > 0 { rows.divider(y, inset: 62) }
+            let row = ApplicationRow(app: app, y: y)
+            row.onRemove = { [weak self] in self?.remove(app) }
+            row.onFocusChange = { [weak self] in
+                guard let self else { return }
+                AppEntry.save(self.apps)
+            }
+            row.beforeRecord = { [weak self] in self?.apps.filter { $0.id != app.id }.forEach { $0.shortcut.stop() } }
+            rows.addSubview(row)
+        }
+    }
+
+    private func remove(_ app: AppEntry) {
+        stopRecording()
+        let alert = NSAlert()
+        alert.messageText = "从启动器移除“\(app.name)”？"
+        alert.informativeText = "将清除这项快捷键和聚焦设置，应用仍保留在 Mac 上。"
+        alert.addButton(withTitle: "移除").hasDestructiveAction = true
+        alert.addButton(withTitle: "取消").keyEquivalent = "\u{1b}"
+        guard let window = root.window else { return }
+        alert.beginSheetModal(for: window) { [weak self] result in
+            guard let self, result == .alertFirstButtonReturn else { return }
+            app.switcher.cancel()
+            app.shortcut.remove()
+            self.apps.removeAll { $0.id == app.id }
+            AppEntry.save(self.apps)
+            self.rebuildRows()
+            self.showLauncher()
+        }
+    }
+
+    @objc private func addApplication() {
+        stopRecording()
+        let panel = NSOpenPanel()
+        panel.directoryURL = URL(fileURLWithPath: "/Applications")
+        panel.allowedContentTypes = [.applicationBundle]
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        panel.prompt = "添加"
+        guard panel.runModal() == .OK, let url = panel.url,
+              let bundleID = Bundle(url: url)?.bundleIdentifier,
+              !apps.contains(where: { $0.id == bundleID }) else { return }
+        let entry = AppEntry(bundleID: bundleID, name: FileManager.default.displayName(atPath: url.path))
+        apps.append(entry)
+        AppEntry.save(apps)
+        rebuildRows()
+        showLauncher()
+        if let row = rows.subviews.last { row.scrollToVisible(row.bounds) }
+    }
 }
 
-private final class ApplicationRow: NSView {
-    override var isFlipped: Bool { true }
+// --- 从系统图标选取高清版本，按屏幕实际像素缩小绘制 ---
+private final class ApplicationIcon: NSImageView {
+    init(bundleID: String) {
+        super.init(frame: NSRect(x: 14, y: ApplicationRow.height / 2 - 20, width: 40, height: 40))
+        let workspace = NSWorkspace.shared
+        guard let url = workspace.urlForApplication(withBundleIdentifier: bundleID) else { return }
+        let source = workspace.icon(forFile: url.path)
+        var target = NSRect(x: 0, y: 0, width: 256, height: 256)
+        if let pixels = source.cgImage(forProposedRect: &target, context: nil, hints: nil) {
+            image = NSImage(cgImage: pixels, size: bounds.size)
+        } else {
+            image = source
+        }
+        imageScaling = .scaleProportionallyUpOrDown
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override func draw(_ dirtyRect: NSRect) {
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current?.imageInterpolation = .high
+        super.draw(dirtyRect)
+        NSGraphicsContext.restoreGraphicsState()
+    }
+}
+
+private final class ApplicationRow: TopDownView {
+    static let height: CGFloat = 68
     let app: AppEntry
     var beforeRecord: (() -> Void)?
-    private let caps = ShortcutCaps(frame: NSRect(x:204,y:13,width:132,height:34))
+    var onRemove: (() -> Void)?
+    var onFocusChange: (() -> Void)?
+    private let focus = NSSwitch()
+    private let caps = ShortcutCaps(frame: NSRect(x: Columns.shortcut - 66, y: 0, width: 132, height: 34))
     private let toggle = NSSwitch()
     private let nameField = NSTextField(labelWithString: "")
     private let warning = NSTextField(labelWithString: "")
 
     init(app: AppEntry, y: CGFloat) {
         self.app = app
-        super.init(frame: NSRect(x:0,y:y,width:414,height:60))
-        let icon = NSImageView(frame: NSRect(x:16,y:12,width:36,height:36))
-        if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: app.id) {
-            icon.image = NSWorkspace.shared.icon(forFile: url.path)
-        }
-        addSubview(icon)
+        super.init(frame: NSRect(x:0,y:y,width:Columns.width,height:Self.height))
+        addSubview(ApplicationIcon(bundleID: app.id))
         nameField.stringValue = app.name
+        nameField.lineBreakMode = .byTruncatingTail
+        nameField.toolTip = app.name
         nameField.font = .systemFont(ofSize:14,weight:.medium)
+        nameField.frame = NSRect(x: 62, y: bounds.midY - 10, width: caps.frame.minX - 70, height: 20)
         addSubview(nameField)
-        warning.frame = NSRect(x:62,y:33,width:138,height:17)
+        if app.switcher.focusProfile != nil {
+            focus.state = app.switcher.focusEnabled ? .on : .off
+            focus.toolTip = "呼出时自动聚焦主聊天框，需要在设置中授权辅助功能"
+            focus.setAccessibilityLabel(app.name + " 自动聚焦输入框")
+            installSwitch(focus, at: Columns.focus, action: #selector(changeFocus))
+        }
+        warning.frame = NSRect(x: caps.frame.minX, y: bounds.midY + 7, width: caps.frame.width, height: 17)
+        warning.alignment = .center
         warning.font = .systemFont(ofSize:11)
         warning.textColor = .systemOrange
         warning.lineBreakMode = .byTruncatingTail
@@ -106,32 +306,56 @@ private final class ApplicationRow: NSView {
         caps.action = #selector(record)
         caps.toolTip = "点击录制快捷键，按 Esc 取消"
         addSubview(caps)
-        toggle.controlSize = .small
-        toggle.sizeToFit()
-        toggle.setFrameOrigin(NSPoint(x:375-toggle.frame.width/2,y:30-toggle.frame.height/2))
         toggle.setAccessibilityLabel("启用" + app.name)
-        toggle.target = self
-        toggle.action = #selector(enable)
-        addSubview(toggle)
+        installSwitch(toggle, at: Columns.enabled, action: #selector(enable))
         menu = NSMenu()
         menu?.addItem(withTitle:"试用呼出",action:#selector(tryApp),keyEquivalent:"").target = self
+        menu?.addItem(.separator())
+        menu?.addItem(withTitle:"从启动器移除…",action:#selector(removeApp),keyEquivalent:"").target = self
         menu?.autoenablesItems = false
+        let more = NSButton(image: NSImage(systemSymbolName: "ellipsis", accessibilityDescription: "更多操作")!,
+                            target: self, action: #selector(showMenu(_:)))
+        more.frame = NSRect(x: bounds.width - 40, y: bounds.midY - 14, width: 28, height: 28)
+        more.isBordered = false
+        more.contentTintColor = .secondaryLabelColor
+        more.setAccessibilityLabel(app.name + " 更多操作")
+        more.toolTip = "试用呼出或移除应用"
+        addSubview(more)
         app.shortcut.changed = { [weak self] in self?.refresh() }
         refresh()
     }
     required init?(coder: NSCoder) { nil }
 
+    private func installSwitch(_ control: NSSwitch, at center: CGFloat, action: Selector) {
+        control.controlSize = .small
+        control.sizeToFit()
+        control.setFrameOrigin(NSPoint(x: center - control.frame.width / 2, y: bounds.midY - control.frame.height / 2))
+        control.target = self
+        control.action = action
+        addSubview(control)
+    }
+
     private func refresh() {
         let shortcut = app.shortcut
         toggle.state = shortcut.enabled ? .on : .off
-        menu?.items.first?.isEnabled = shortcut.enabled
-        nameField.frame = NSRect(x:62,y:shortcut.error.isEmpty ? 20 : 11,width:138,height:20)
-        nameField.textColor = shortcut.enabled ? .labelColor : .secondaryLabelColor
+        toggle.isEnabled = !shortcut.label.isEmpty
+        menu?.items.first?.isEnabled = shortcut.enabled || shortcut.label.isEmpty
+        caps.frame.origin.y = bounds.midY - caps.frame.height / 2 - (shortcut.error.isEmpty ? 0 : 10)
+        nameField.textColor = shortcut.enabled || shortcut.label.isEmpty ? .labelColor : .secondaryLabelColor
         warning.stringValue = shortcut.error
         warning.toolTip = shortcut.error
-        caps.title = shortcut.recording ? "按下组合键…" : shortcut.label
+        caps.title = shortcut.recording ? "按下组合键…" : (shortcut.label.isEmpty ? "录制快捷键" : shortcut.label)
         caps.setAccessibilityLabel(app.name + " 快捷键 " + caps.title)
+        caps.toolTip = shortcut.label.isEmpty ? "点击录制快捷键，按 Esc 取消" : shortcut.label + " · 点击重新录制"
         caps.needsDisplay = true
+    }
+    @objc private func showMenu(_ sender: NSButton) {
+        menu?.popUp(positioning: nil, at: NSPoint(x: sender.frame.minX, y: sender.frame.maxY), in: self)
+    }
+    @objc private func removeApp() { onRemove?() }
+    @objc private func changeFocus() {
+        app.switcher.focusEnabled = focus.state == .on
+        onFocusChange?()
     }
     @objc private func record() { beforeRecord?(); app.shortcut.record() }
     @objc private func enable() {
@@ -145,10 +369,17 @@ private final class ApplicationRow: NSView {
 private final class ShortcutCaps: NSButton {
     override func draw(_ dirtyRect: NSRect) {
         let recording = title.hasPrefix("按下")
-        let parts = recording ? [title] : title.map(String.init)
-        let width: CGFloat = recording ? 128 : 23
-        for (i,part) in parts.reversed().enumerated() {
-            let rect = NSRect(x: bounds.width-width-CGFloat(i)*(width+3), y:4, width:width, height:25)
+        let prompt = recording || title == "录制快捷键"
+        let parts: [String]
+        if prompt { parts = [title] }
+        else if title.hasPrefix("⌃⌥⇧⌘") { parts = ["Hyper", String(title.dropFirst(4))] }
+        else if title.hasPrefix("⌃⌥⇧") { parts = ["Meh", String(title.dropFirst(3))] }
+        else { parts = title.map(String.init) }
+        let widths: [CGFloat] = parts.map { prompt ? 128 : ($0 == "Hyper" ? 56 : ($0 == "Meh" ? 44 : 23)) }
+        var x = round((bounds.width - widths.reduce(0,+) - CGFloat(parts.count - 1)*3) / 2)
+        for (part, width) in zip(parts, widths) {
+            let rect = NSRect(x: x, y:4, width:width, height:25)
+            x += width + 3
             let path = NSBezierPath(roundedRect:rect.insetBy(dx:0.5,dy:0.5),xRadius:6,yRadius:6)
             let ink = recording ? NSColor.controlAccentColor : NSColor.labelColor
             ink.withAlphaComponent(isHighlighted || recording ? 0.12 : 0.055).setFill()
@@ -157,7 +388,7 @@ private final class ShortcutCaps: NSButton {
             path.lineWidth = 0.6
             path.stroke()
             let text = NSAttributedString(string:part,attributes:[
-                .font:NSFont.systemFont(ofSize:recording ? 12 : 14,weight:.medium),.foregroundColor:ink])
+                .font:NSFont.systemFont(ofSize:prompt ? 12 : 14,weight:.medium),.foregroundColor:ink])
             text.draw(at:NSPoint(x:rect.midX-text.size().width/2,y:rect.midY-text.size().height/2))
         }
     }
