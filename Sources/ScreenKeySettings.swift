@@ -398,7 +398,6 @@ final class ScreenKeySettingsStore: ObservableObject {
     @Published var shortcutError = ""
     @Published var permission: ScreenKeyPermission = .unknown
     @Published var secureInputEnabled = false
-    @Published var shortcutMessage = ""
 
     private var permissionTimer: Timer?
     private var shortcutMonitor: Any?
@@ -437,7 +436,6 @@ final class ScreenKeySettingsStore: ObservableObject {
             return
         }
         shortcutError = ""
-        shortcutMessage = ""
         recordingShortcut = true
         shortcutMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self else { return event }
@@ -579,7 +577,6 @@ final class ScreenKeySettingsStore: ObservableObject {
         toggleModifiers = modifiers
         shortcutError = ""
         ScreenKeyPreferences.saveToggleShortcut(key: key, modifiers: modifiers)
-        shortcutMessage = "全局切换快捷键已更新。"
     }
 
     func clearToggleShortcut() {
@@ -589,7 +586,6 @@ final class ScreenKeySettingsStore: ObservableObject {
         enabled = false
         shortcutError = ""
         ScreenKeyPreferences.clearToggleShortcut()
-        shortcutMessage = "已清空快捷键，屏幕键显示已关闭。"
     }
 }
 
@@ -667,15 +663,6 @@ struct ScreenKeySettingsFormView: View {
                 }
             } header: {
                 Text("屏幕键显示")
-            } footer: {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("• 快捷键：点击胶囊录制组合键（Esc 取消）；清空快捷键后将关闭并禁用屏幕键显示。")
-                    Text("• 内存绘制：按键仅用于浮层展示，停留与淡出结束后立即清除。")
-                    Text("• 自动暂停：安全输入、权限撤销或关闭显示时立即停止监听。")
-                    if !store.shortcutMessage.isEmpty {
-                        Text("• 状态：\(store.shortcutMessage)")
-                    }
-                }
             }
 
             Section {
