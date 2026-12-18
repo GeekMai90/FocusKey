@@ -1,7 +1,7 @@
 /**
- * [INPUT]: ScreenKeyPreferences、Input Monitoring 状态与 AppKit 原生控件
- * [OUTPUT]: 可嵌入任意设置导航的独立 ScreenKeySettingsView，配置开关、筛选、外观和切换热键
- * [POS]: 不拥有主窗口、导航或全局布局；父级只需按 preferredHeight 放置此内容视图
+ * [INPUT]: ScreenKeyPreferences、Input Monitoring 状态、分布式状态通知与 AppKit 原生控件
+ * [OUTPUT]: 可嵌入任意设置导航的独立自适应浅深色 ScreenKeySettingsView，配置开关、筛选、外观和切换热键
+ * [POS]: 不拥有主窗口、导航或全局布局；父级只需按 preferredHeight 放置此内容视图并在切页/激活时刷新
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
 import AppKit
@@ -42,16 +42,19 @@ final class ScreenKeySettingsView: NSView {
 
     deinit {
         permissionTimer?.invalidate()
+        DistributedNotificationCenter.default().removeObserver(self)
     }
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         permissionTimer?.invalidate()
+        permissionTimer = nil
         guard window != nil else { return }
+        refresh()
         permissionTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.refreshPermission() }
     }
 
-    func refresh() {
+    @objc func refresh() {
         enableSwitch.state = ScreenKeyPreferences.enabled ? .on : .off
         mouseSwitch.state = ScreenKeyPreferences.mouseClicks ? .on : .off
         bezelSwitch.state = ScreenKeyPreferences.bezelEnabled ? .on : .off
@@ -80,16 +83,12 @@ final class ScreenKeySettingsView: NSView {
     }
 
     private func configure() {
-        let heading = label("按键显示", size: 15, weight: .semibold)
-        heading.frame = NSRect(x: 16, y: 0, width: 160, height: 22)
+        let heading = label("浮层与快捷键", size: 12, weight: .semibold, secondary: true)
+        heading.frame = NSRect(x: 2, y: 4, width: 160, height: 18)
         addSubview(heading)
 
-        let card = ScreenKeySettingsCard(frame: NSRect(x: 0, y: 32, width: bounds.width, height: bounds.height - 32))
+        let card = ScreenKeySettingsCard(frame: NSRect(x: 0, y: 28, width: bounds.width, height: bounds.height - 28))
         card.wantsLayer = true
-        card.layer?.cornerRadius = 12
-        card.layer?.borderWidth = 1 / (window?.backingScaleFactor ?? 2)
-        card.layer?.borderColor = NSColor.separatorColor.cgColor
-        card.layer?.backgroundColor = NSColor.controlBackgroundColor.cgColor
         addSubview(card)
 
         enableSwitch.frame = NSRect(x: 16, y: 11, width: 40, height: 24)
@@ -248,6 +247,10 @@ final class ScreenKeySettingsView: NSView {
         message.textColor = .secondaryLabelColor
         message.lineBreakMode = .byTruncatingTail
         card.addSubview(message)
+
+        let center = DistributedNotificationCenter.default()
+        center.addObserver(self, selector: #selector(refresh), name: ScreenKeyPreferences.changed, object: nil)
+        center.addObserver(self, selector: #selector(refresh), name: ScreenKeyPreferences.statusChanged, object: nil)
     }
 
     private func refreshPermission() {
@@ -349,4 +352,17 @@ final class ScreenKeySettingsView: NSView {
 
 private final class ScreenKeySettingsCard: NSView {
     override var isFlipped: Bool { true }
+    override var wantsUpdateLayer: Bool { true }
+
+    override func updateLayer() {
+        layer?.cornerRadius = 12
+        layer?.borderWidth = 1 / (window?.backingScaleFactor ?? 2)
+        layer?.borderColor = NSColor.separatorColor.cgColor
+        layer?.backgroundColor = NSColor.controlBackgroundColor.cgColor
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        needsDisplay = true
+    }
 }

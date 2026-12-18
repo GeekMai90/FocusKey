@@ -1,13 +1,15 @@
 /**
- * [INPUT]: 辅助功能信任状态、SMAppService 登录项、GitHub 版本更新与发布者信任状态、键盘偏好与菜单栏进程反馈
- * [OUTPUT]: 开机启动、辅助功能、受限官方链接的软件更新行与四项键盘增强开关，异常或降级时提供安全手动入口
- * [POS]: 系统控件随共享窗口宽度靠右排列，进入页面和窗口重新激活时回读授权与登录项
+ * [INPUT]: 辅助功能信任状态、Input Monitoring 状态、SMAppService 登录项、GitHub 版本更新与发布者信任状态、键盘偏好与菜单栏进程反馈
+ * [OUTPUT]: 通用页分组卡片（开机启动、软件更新、辅助功能与输入监控状态及说明）与键盘增强四项开关，异常或降级时提供安全手动入口
+ * [POS]: 供 SettingsController 在通用与键盘增强分区中按 preferredHeight 嵌入，进入页面、窗口激活或收到状态通知时回读状态
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
 import AppKit
+import Carbon
 import ServiceManagement
 
 final class KeyboardOptions: TopDownView {
+    private(set) var preferredHeight: CGFloat = 296
     private let status = NSTextField(labelWithString: "")
     private lazy var retry = NSButton(title: "刷新", target: self, action: #selector(retryRefresh))
     private var switches = [KeyFeature: NSSwitch]()
@@ -19,27 +21,26 @@ final class KeyboardOptions: TopDownView {
     }
 
     func configure() {
-        let title = NSTextField(labelWithString: "键盘增强")
-        title.font = .systemFont(ofSize: 14, weight: .semibold)
-        title.frame = NSRect(x: 1, y: 0, width: 100, height: 22)
-        addSubview(title)
+        let groupTitle = makeSectionGroupLabel("按键映射与导航", y: 0, width: bounds.width)
+        addSubview(groupTitle)
+
         let entries: [(KeyFeature, String, String)] = [
             (.hyper, "Caps Lock 作为 Hyper", "按住配合其他键发送 ⌃⌥⇧⌘，同时占用实体菜单键"),
             (.escape, "轻按 Caps Lock 发送 Esc", "单独按下并在 1 秒内松开"),
             (.meh, "右 Option 作为 Meh", "按住配合其他键发送 ⌃⌥⇧"),
             (.navigation, "Vim 方向键", "Hyper + H J K L 对应 ← ↓ ↑ →，Hyper + 分号对应 ⌘→")
         ]
-        let rowHeight: CGFloat = 52
-        let card = SettingsSurface(frame: NSRect(x: 0, y: 30, width: bounds.width, height: CGFloat(entries.count) * rowHeight))
+        let rowHeight: CGFloat = 56
+        let card = SettingsSurface(frame: NSRect(x: 0, y: 26, width: bounds.width, height: CGFloat(entries.count) * rowHeight))
         for (index, entry) in entries.enumerated() {
             let y = CGFloat(index) * rowHeight
             if index > 0 { card.divider(y, inset: 16) }
-            _ = card.text(entry.1, NSRect(x: 16, y: y+6, width: 390, height: 20))
-            _ = card.text(entry.2, NSRect(x: 16, y: y+27, width: 410, height: 18), size: 11, secondary: true)
+            _ = card.text(entry.1, NSRect(x: 16, y: y + 8, width: bounds.width - 96, height: 20))
+            _ = card.text(entry.2, NSRect(x: 16, y: y + 30, width: bounds.width - 96, height: 18), size: 11, weight: .regular, secondary: true)
             let control = NSSwitch()
             control.controlSize = .small
             control.sizeToFit()
-            control.setFrameOrigin(NSPoint(x: bounds.width-39-control.frame.width/2, y: y+26-control.frame.height/2))
+            control.setFrameOrigin(NSPoint(x: bounds.width - 16 - control.frame.width, y: y + (rowHeight - control.frame.height) / 2))
             control.setAccessibilityLabel(entry.1)
             control.target = self
             control.action = #selector(change(_:))
@@ -48,14 +49,20 @@ final class KeyboardOptions: TopDownView {
         }
         card.styleCard()
         addSubview(card)
-        status.frame = NSRect(x: 2, y: card.frame.maxY + 11, width: bounds.width-64, height: 20)
+
+        status.frame = NSRect(x: 2, y: card.frame.maxY + 12, width: bounds.width - 68, height: 20)
         status.font = .systemFont(ofSize: 12)
         status.textColor = .systemOrange
         addSubview(status)
         retry.isHidden = true
+        retry.bezelStyle = .rounded
         retry.controlSize = .small
-        retry.frame = NSRect(x: bounds.width-60, y: card.frame.maxY + 6, width: 60, height: 26)
+        retry.frame = NSRect(x: bounds.width - 60, y: card.frame.maxY + 8, width: 60, height: 26)
         addSubview(retry)
+
+        preferredHeight = retry.frame.maxY + 6
+        frame.size.height = preferredHeight
+
         DistributedNotificationCenter.default().addObserver(self, selector: #selector(receive(_:)),
             name: KeyFeature.status, object: nil)
     }
@@ -90,7 +97,7 @@ final class KeyboardOptions: TopDownView {
     }
 }
 
-final class SystemOptions: SettingsSurface {
+final class SystemOptions: TopDownView {
     private enum UpdateState {
         case idle
         case checking
@@ -100,11 +107,14 @@ final class SystemOptions: SettingsSurface {
         case error(String)
     }
 
+    private(set) var preferredHeight: CGFloat = 400
     private let privacy = NSButton()
+    private let inputPrivacy = NSButton()
     private let login = NSSwitch()
     private let approval = NSButton()
     private let updateButton = NSButton()
     private var status: NSTextField!
+    private var inputStatus: NSTextField!
     private var updateStatus: NSTextField!
     private var lastTrusted: Bool?
     private var updateState: UpdateState = .idle
@@ -113,9 +123,9 @@ final class SystemOptions: SettingsSurface {
     var parentPID: pid_t = 0
     var requiresVerifiedParent: Bool = false
     private let requestKey = "requestedAccessibility"
-    private let loginY: CGFloat = 23
-    private let privacyY: CGFloat = 69
-    private let updateY: CGFloat = 115
+
+    private let systemRowHeight: CGFloat = 48
+    private let permissionRowHeight: CGFloat = 62
 
     deinit {
         DistributedNotificationCenter.default().removeObserver(self)
@@ -123,70 +133,188 @@ final class SystemOptions: SettingsSurface {
     }
 
     func configure() {
-        for (name, symbol, y) in [
-            ("开机启动", "power", loginY),
-            ("辅助功能", "accessibility", privacyY),
-            ("软件更新", "arrow.triangle.2.circlepath", updateY)
-        ] {
-            let image = NSImageView(frame: NSRect(x: 25, y: y - 9, width: 18, height: 18))
-            image.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
-            image.contentTintColor = .secondaryLabelColor
-            addSubview(image)
-            _ = text(name, NSRect(x: 62, y: y - 9, width: 100, height: 20))
-        }
-        divider(46, inset: 62)
-        divider(92, inset: 62)
-        status = text("", .zero, size: 12, secondary: true)
-        status.alignment = .right
-        updateStatus = text("", NSRect(x: 166, y: updateY - 9, width: bounds.width - 288, height: 19), size: 12, secondary: true)
+        let width = bounds.width
+        let rightEdge = width - 16
+
+        // --- 分组 1：启动与更新 ---
+        addSubview(makeSectionGroupLabel("启动与更新", y: 0, width: width))
+        let systemCard = SettingsSurface(frame: NSRect(x: 0, y: 26, width: width, height: systemRowHeight * 2))
+        let loginCenterY = systemRowHeight / 2
+        let updateCenterY = systemRowHeight + systemRowHeight / 2
+
+        addRowIcon("power", in: systemCard, centerY: loginCenterY)
+        _ = systemCard.text("开机启动", NSRect(x: 48, y: loginCenterY - 10, width: 120, height: 20))
+        systemCard.divider(systemRowHeight, inset: 48)
+
+        addRowIcon("arrow.triangle.2.circlepath", in: systemCard, centerY: updateCenterY)
+        _ = systemCard.text("软件更新", NSRect(x: 48, y: updateCenterY - 10, width: 96, height: 20))
+
+        updateStatus = systemCard.text("", NSRect(x: 146, y: updateCenterY - 9, width: rightEdge - 114 - 146, height: 19), size: 12, weight: .regular, secondary: true)
         updateStatus.alignment = .right
         updateStatus.lineBreakMode = .byTruncatingTail
-        for button in [privacy, approval, updateButton] {
-            button.bezelStyle = .rounded
-            button.controlSize = .small
-            button.target = self
-            addSubview(button)
-        }
-        privacy.action = #selector(request)
-        approval.title = "前往系统设置允许"
-        approval.action = #selector(openLogin)
-        approval.frame = NSRect(x: bounds.width - 209, y: loginY - 14, width: 140, height: 28)
-        updateButton.action = #selector(updateAction)
-        updateButton.frame = NSRect(x: bounds.width - 118, y: updateY - 14, width: 102, height: 28)
+
         login.controlSize = .small
         login.sizeToFit()
-        login.setFrameOrigin(NSPoint(x: bounds.width - 39 - login.frame.width / 2, y: loginY - login.frame.height / 2))
+        login.setFrameOrigin(NSPoint(x: rightEdge - login.frame.width, y: loginCenterY - login.frame.height / 2))
         login.setAccessibilityLabel("开机启动")
         login.toolTip = "登录 Mac 后自动在菜单栏运行 FocusKey"
         login.target = self
         login.action = #selector(changeLogin)
-        addSubview(login)
+        systemCard.addSubview(login)
+
+        configureButton(approval, title: "前往系统设置允许", action: #selector(openLogin), in: systemCard)
+        approval.frame = NSRect(x: login.frame.minX - 150, y: loginCenterY - 14, width: 140, height: 28)
+
+        configureButton(updateButton, title: "检查更新", action: #selector(updateAction), in: systemCard)
+        updateButton.frame = NSRect(x: rightEdge - 102, y: updateCenterY - 14, width: 102, height: 28)
+
+        systemCard.styleCard()
+        addSubview(systemCard)
+
+        // --- 分组 2：系统权限 ---
+        let permissionLabelY = systemCard.frame.maxY + 18
+        addSubview(makeSectionGroupLabel("系统权限", y: permissionLabelY, width: width))
+        let permissionCard = SettingsSurface(frame: NSRect(x: 0, y: permissionLabelY + 24, width: width, height: permissionRowHeight * 2))
+        let axCenterY = permissionRowHeight / 2
+        let inputCenterY = permissionRowHeight + permissionRowHeight / 2
+
+        addRowIcon("accessibility", in: permissionCard, centerY: axCenterY)
+        _ = permissionCard.text("辅助功能", NSRect(x: 48, y: 12, width: 120, height: 20))
+        let axSubtitle = permissionCard.text("用于自动聚焦输入框与键盘增强", NSRect(x: 48, y: 33, width: 224, height: 17), size: 11, weight: .regular, secondary: true)
+        axSubtitle.lineBreakMode = .byTruncatingTail
+        permissionCard.divider(permissionRowHeight, inset: 48)
+
+        addRowIcon("hand.raised", in: permissionCard, centerY: inputCenterY)
+        _ = permissionCard.text("输入监控", NSRect(x: 48, y: permissionRowHeight + 12, width: 120, height: 20))
+        let inputSubtitle = permissionCard.text("仅开启按键显示时用于浮层展示", NSRect(x: 48, y: permissionRowHeight + 33, width: 224, height: 17), size: 11, weight: .regular, secondary: true)
+        inputSubtitle.lineBreakMode = .byTruncatingTail
+
+        status = permissionCard.text("", .zero, size: 12, weight: .medium, secondary: true)
+        status.alignment = .right
+        configureButton(privacy, title: "请求权限", action: #selector(request), in: permissionCard)
+        privacy.frame = NSRect(x: rightEdge - 102, y: axCenterY - 14, width: 102, height: 28)
+
+        inputStatus = permissionCard.text("", NSRect(x: 278, y: inputCenterY - 9, width: rightEdge - 110 - 278, height: 19), size: 12, weight: .medium, secondary: true)
+        inputStatus.alignment = .right
+        inputStatus.lineBreakMode = .byTruncatingTail
+        configureButton(inputPrivacy, title: "打开系统设置", action: #selector(requestInputMonitoring), in: permissionCard)
+        inputPrivacy.frame = NSRect(x: rightEdge - 102, y: inputCenterY - 14, width: 102, height: 28)
+
+        permissionCard.styleCard()
+        addSubview(permissionCard)
+
+        // --- 分组 3：权限说明与隐私边界 ---
+        let guidanceLabelY = permissionCard.frame.maxY + 18
+        addSubview(makeSectionGroupLabel("权限与隐私说明", y: guidanceLabelY, width: width))
+        let guidanceText = [
+            "• 辅助功能：用于 ChatGPT、豆包与微信的输入框聚焦及 Hyper / Meh / Vim 键盘增强。",
+            "• 输入监控：默认关闭；仅在你主动开启「按键显示」并授权后临时监听，停留与淡出结束后立即清除，绝不写入日志或文件。",
+            "• 在系统设置更改权限后返回本窗口会自动刷新状态；应用更新后若权限未生效，可在系统设置中重新勾选 FocusKey。"
+        ].joined(separator: "\n")
+        let guidanceField = NSTextField(wrappingLabelWithString: guidanceText)
+        guidanceField.font = .systemFont(ofSize: 11.5)
+        guidanceField.textColor = .secondaryLabelColor
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineSpacing = 4
+        guidanceField.attributedStringValue = NSAttributedString(
+            string: guidanceText,
+            attributes: [
+                .font: NSFont.systemFont(ofSize: 11.5),
+                .foregroundColor: NSColor.secondaryLabelColor,
+                .paragraphStyle: paragraph
+            ]
+        )
+        let textWidth = width - 32
+        guidanceField.preferredMaxLayoutWidth = textWidth
+        let measured = guidanceField.sizeThatFits(NSSize(width: textWidth, height: 400))
+        let guidanceCardHeight = ceil(measured.height) + 22
+        let guidanceCard = SettingsSurface(frame: NSRect(x: 0, y: guidanceLabelY + 24, width: width, height: guidanceCardHeight))
+        guidanceField.frame = NSRect(x: 16, y: 11, width: textWidth, height: ceil(measured.height))
+        guidanceCard.addSubview(guidanceField)
+        guidanceCard.styleCard()
+        addSubview(guidanceCard)
+
+        preferredHeight = guidanceCard.frame.maxY
+        frame.size.height = preferredHeight
+
         if let cached = Updater.cachedRelease {
             updateState = .available(cached)
         }
         renderUpdateState()
-        DistributedNotificationCenter.default().addObserver(self, selector: #selector(syncCachedUpdate),
+        let center = DistributedNotificationCenter.default()
+        center.addObserver(self, selector: #selector(syncCachedUpdate),
             name: Updater.availableNotification, object: nil)
-        styleCard()
+        center.addObserver(self, selector: #selector(syncInputMonitoring),
+            name: ScreenKeyPreferences.changed, object: nil)
+        center.addObserver(self, selector: #selector(syncInputMonitoring),
+            name: ScreenKeyPreferences.statusChanged, object: nil)
+    }
+
+    private func addRowIcon(_ symbol: String, in view: NSView, centerY: CGFloat) {
+        let image = NSImageView(frame: NSRect(x: 18, y: centerY - 9, width: 18, height: 18))
+        image.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+        image.contentTintColor = .secondaryLabelColor
+        image.setAccessibilityElement(false)
+        view.addSubview(image)
+    }
+
+    private func configureButton(_ button: NSButton, title: String, action: Selector, in view: NSView) {
+        button.title = title
+        button.bezelStyle = .rounded
+        button.controlSize = .small
+        button.target = self
+        button.action = action
+        view.addSubview(button)
     }
 
     @discardableResult
     func refresh() -> Bool {
+        let rightEdge = bounds.width - 16
+        let axCenterY = permissionRowHeight / 2
         let trusted = AXIsProcessTrusted()
         let changed = lastTrusted != nil && lastTrusted != trusted
         lastTrusted = trusted
         let requested = UserDefaults.standard.bool(forKey: requestKey)
         privacy.isHidden = trusted
         privacy.title = requested ? "打开系统设置" : "请求权限"
-        privacy.frame = NSRect(x: bounds.width - 118, y: privacyY - 14, width: 102, height: 28)
-        status.frame = NSRect(x: 166, y: privacyY - 9, width: bounds.width - (trusted ? 188 : 288), height: 19)
+        status.frame = NSRect(
+            x: 278,
+            y: axCenterY - 9,
+            width: rightEdge - (trusted ? 0 : 110) - 278,
+            height: 19
+        )
         status.textColor = trusted ? .systemGreen : .secondaryLabelColor
         status.stringValue = trusted ? "已授权" : "未授权"
+
         let state = SMAppService.mainApp.status
         login.state = state == .enabled ? .on : .off
         approval.isHidden = state != .requiresApproval
+
+        syncInputMonitoring()
         syncCachedUpdate()
         return changed
+    }
+
+    @objc private func syncInputMonitoring() {
+        let permission = ScreenKeyPermission.current
+        if IsSecureEventInputEnabled() {
+            inputStatus.stringValue = "安全输入暂停"
+            inputStatus.textColor = .systemOrange
+            inputStatus.toolTip = "当前处于 macOS 安全输入状态，已暂停按键监听并清空浮层"
+        } else {
+            inputStatus.stringValue = permission.title
+            inputStatus.toolTip = nil
+            switch permission {
+            case .granted:
+                inputStatus.textColor = .systemGreen
+            case .denied:
+                inputStatus.textColor = .systemOrange
+            case .unknown:
+                inputStatus.textColor = .secondaryLabelColor
+            }
+        }
+        inputPrivacy.title = permission == .unknown ? "请求权限" : "打开系统设置"
+        inputPrivacy.setAccessibilityLabel("输入监控权限：\(inputPrivacy.title)")
     }
 
     func cancelUpdate() {
@@ -500,13 +628,28 @@ final class SystemOptions: SettingsSurface {
     }
 
     @objc private func request() {
-        if !UserDefaults.standard.bool(forKey:requestKey) {
-            UserDefaults.standard.set(true,forKey:requestKey)
-            _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt":true] as CFDictionary)
-        } else if let url = URL(string:"x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+        if !UserDefaults.standard.bool(forKey: requestKey) {
+            UserDefaults.standard.set(true, forKey: requestKey)
+            _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
+        } else if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
             NSWorkspace.shared.open(url)
         }
         refresh()
+    }
+
+    @objc private func requestInputMonitoring() {
+        if ScreenKeyPermission.current != .unknown {
+            ScreenKeyPermission.openSettings()
+        } else {
+            ScreenKeyPermission.request()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
+                guard let self else { return }
+                self.syncInputMonitoring()
+                if ScreenKeyPermission.current != .granted {
+                    ScreenKeyPermission.openSettings()
+                }
+            }
+        }
     }
 
     @objc private func openLogin() { SMAppService.openSystemSettingsLoginItems() }
@@ -522,9 +665,9 @@ final class SystemOptions: SettingsSurface {
                 try service.unregister()
             }
         } catch {
-            let alert = NSAlert(error:error)
+            let alert = NSAlert(error: error)
             alert.messageText = "无法更改开机启动设置"
-            if let window { alert.beginSheetModal(for:window) }
+            if let window { alert.beginSheetModal(for: window) }
         }
     }
 }

@@ -1,7 +1,7 @@
 /**
  * [INPUT]: FocusMark、用户应用清单、ChatApp 聚焦能力、KeyboardEngine、ScreenKeyDisplay、Updater、UpdateSwapper 和 SettingsController
- * [OUTPUT]: 菜单栏控制启动器与按键浮层，右键直达设置和更新；按需启动安全更新 helper
- * [POS]: 按键显示与键盘增强由菜单栏进程分别持有，设置子进程通过共享偏好和分布式通知交接配置
+ * [OUTPUT]: 菜单栏控制启动器与按键浮层，右键直达设置和更新；全尺寸内容透明标题栏与 unified NSToolbar 承载液态玻璃侧边栏设置窗口；按需启动安全更新 helper
+ * [POS]: 按键显示与键盘增强由菜单栏进程分别持有，设置子进程通过共享偏好、启动参数与管道交接配置和分区切换
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
 import AppKit
@@ -86,7 +86,9 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 self?.presentSwapFailureAlert(swapFailure)
             }
         }
-        if !UserDefaults.standard.bool(forKey: "introducedFocusMark") {
+        if CommandLine.arguments.contains("--system-options") {
+            openSettings()
+        } else if !UserDefaults.standard.bool(forKey: "introducedFocusMark") {
             show()
             UserDefaults.standard.set(true, forKey: "introducedFocusMark")
         }
@@ -180,10 +182,16 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             requiresVerifiedParent: settingsOnly
         )
         let window = NSWindow(contentViewController: controller)
-        window.styleMask = [.titled, .closable, .miniaturizable]
+        window.styleMask = [.titled, .closable, .miniaturizable, .fullSizeContentView]
         window.title = "FocusKey"
+        window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
         window.titlebarSeparatorStyle = .none
+        let toolbar = NSToolbar(identifier: NSToolbar.Identifier("FocusKeySettingsToolbar"))
+        toolbar.displayMode = .iconOnly
+        toolbar.showsBaselineSeparator = false
+        window.toolbar = toolbar
+        window.toolbarStyle = .unified
         window.delegate = self
         window.isReleasedWhenClosed = false
         window.center()

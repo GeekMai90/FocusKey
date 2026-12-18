@@ -2,7 +2,7 @@
 Swift 5 语言模式 + AppKit 浮层 + ServiceManagement + Carbon HotKey/键盘布局 + Core Graphics 事件过滤 + IOKit Input Monitoring + hidutil + macOS Accessibility + CryptoKit + Security，最低 macOS 14。
 <directory>
 .github/ - GitHub Actions 最小权限验证、无密演练与稳定标签自动发布流水线，详见 .github/AGENTS.md
-Sources/ - 菜单栏与可选键盘增强、用户授权后的屏幕按键浮层、GitHub 更新检查与安全自更新、按需启动的窗口进程、应用启动器、独立设置内容、快捷键与输入框识别，详见 Sources/AGENTS.md
+Sources/ - 菜单栏与可选键盘增强、用户授权后的屏幕按键浮层、GitHub 更新检查与安全自更新、按需启动的现代侧边栏四分区设置窗口（通用/快捷启动/键盘增强/按键显示）、快捷键与输入框识别，详见 Sources/AGENTS.md
 Tools/ - 通用发布打包、Ed25519 清单签名/验签/干跑工具与一次性 GitHub 受保护环境配置脚本，不参与主应用编译，详见 Tools/AGENTS.md
 Tests/ - 隔离运行的更新器回归测试套件与执行脚本，不触碰已安装应用、运行实例与用户下载目录，详见 Tests/AGENTS.md
 docs/ - 中文自动发布、签名策略说明与版本发布说明，详见 docs/AGENTS.md
