@@ -103,7 +103,7 @@ final class AppRowModel: ObservableObject, Identifiable {
     }
 }
 
-// --- 统一协调四分区导航、应用清单与各子模块生命周期 ---
+// --- 统一协调五分区导航、应用清单与各子模块生命周期 ---
 final class SettingsAppStore: ObservableObject {
     @Published var selection: SettingsSection = .general
     @Published var rows: [AppRowModel]

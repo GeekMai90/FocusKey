@@ -1,7 +1,7 @@
 /**
  * [INPUT]: 用户显式启用状态、Input Monitoring 授权、只读 Core Graphics 事件、输入源变化通知与 ScreenKeyOverlay
- * [OUTPUT]: 按需安装 listen-only 事件 tap、缓存键盘布局与外观偏好并把短暂组合键交给浮层
- * [POS]: 菜单栏进程唯一的按键观察入口，停用时零后台定时器唤醒；权限/安全输入任一不满足时不创建 tap，字符只流向内存浮层
+ * [OUTPUT]: 按需安装 listen-only 事件 tap、缓存键盘布局与外观偏好、仅以键码集合追踪按压状态并把短暂组合键交给浮层
+ * [POS]: 菜单栏进程唯一的按键观察入口，服务层不保留任何按键字符；停用/休眠时停止 tap 与监测定时器，失权/安全输入时立即停止 tap 并清空浮层与短暂状态
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
 import AppKit
@@ -177,9 +177,9 @@ final class ScreenKeyDisplay: NSObject {
     private var previousPermission = ScreenKeyPermission.current
     private var shortcut = ScreenKeyToggleShortcut()
     private let overlay = ScreenKeyOverlay()
-    private var heldKeys = [Int: String]()
+    private var heldKeyCodes = Set<Int>()
     private var chordDisplayed = false
-    private var pendingToggleFeedback: Bool?
+    private var pendingEnabledNotice = false
     private var stopped = false
     private var previousSecureInput = IsSecureEventInputEnabled()
     private var cachedEnabled = false
@@ -221,18 +221,19 @@ final class ScreenKeyDisplay: NSObject {
 
     func toggle() {
         guard ScreenKeyPreferences.hasToggleShortcut else {
+            pendingEnabledNotice = false
             ScreenKeyPreferences.setEnabled(false, requestPermission: false)
             return
         }
         let next = !ScreenKeyPreferences.enabled
-        pendingToggleFeedback = next
+        pendingEnabledNotice = next
         ScreenKeyPreferences.setEnabled(next)
     }
 
     @objc func reload() {
         guard !stopped else { return }
-        let toggleFeedback = pendingToggleFeedback
-        pendingToggleFeedback = nil
+        let showEnabledNotice = pendingEnabledNotice
+        pendingEnabledNotice = false
         shortcut.refresh()
         cachedEnabled = ScreenKeyPreferences.enabled
         cachedMode = ScreenKeyPreferences.mode
@@ -245,11 +246,7 @@ final class ScreenKeyDisplay: NSObject {
             stopPermissionTimer()
             removeTap()
             clearTransientState()
-            if toggleFeedback == false {
-                overlay.showNotice("按键屏幕显示关闭", tone: .inactive, appearance: cachedAppearance)
-            } else {
-                overlay.clear()
-            }
+            overlay.clear()
             publishStatus()
             return
         }
@@ -257,22 +254,18 @@ final class ScreenKeyDisplay: NSObject {
         guard previousPermission == .granted, !previousSecureInput else {
             removeTap()
             clearTransientState()
-            if toggleFeedback == true {
-                let text = previousSecureInput ? "安全输入期间已暂停" : "需要输入监控权限"
-                overlay.showNotice(text, tone: .warning, appearance: cachedAppearance)
-            } else {
-                overlay.clear()
-            }
-            publishStatus()
-            return
-        }
-        guard installTap() else {
             overlay.clear()
             publishStatus()
             return
         }
-        if toggleFeedback == true {
-            overlay.showNotice("按键屏幕显示开启", tone: .active, appearance: cachedAppearance)
+        guard installTap() else {
+            clearTransientState()
+            overlay.clear()
+            publishStatus()
+            return
+        }
+        if showEnabledNotice {
+            overlay.showEnabledNotice("按键屏幕显示开启", appearance: cachedAppearance)
         } else {
             overlay.configure(cachedAppearance)
             if cachedAppearance.visualizer == .svelte { overlay.showSvelteIfNeeded() }
@@ -361,20 +354,19 @@ final class ScreenKeyDisplay: NSObject {
     }
 
     private func receive(_ type: CGEventType, _ event: CGEvent) {
-        guard cachedEnabled, ScreenKeyPermission.current == .granted else {
+        let permission = ScreenKeyPermission.current
+        let secureInput = IsSecureEventInputEnabled()
+        guard cachedEnabled, permission == .granted, !secureInput else {
+            previousPermission = permission
+            previousSecureInput = secureInput
             removeTap()
             overlay.clear()
             clearTransientState()
+            publishStatus()
             return
         }
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
             if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
-            return
-        }
-        guard !IsSecureEventInputEnabled() else {
-            removeTap()
-            overlay.clear()
-            clearTransientState()
             return
         }
         let keyCode = Int(event.getIntegerValueField(.keyboardEventKeycode))
@@ -385,16 +377,16 @@ final class ScreenKeyDisplay: NSObject {
             guard cachedMode.includes(flags) else { break }
             let keyLabel = ScreenKeyKeyLabels.label(for: keyCode, flags: flags)
             let tokens = buildChordTokens(keyCode: keyCode, keyLabel: keyLabel, flags: flags, modifiers: mods)
-            heldKeys[keyCode] = keyLabel
+            heldKeyCodes.insert(keyCode)
             chordDisplayed = true
             overlay.keyDown(tokens: tokens, isModifierOnly: false, modifiers: mods,
                             appearance: cachedAppearance)
         case .keyUp:
-            heldKeys.removeValue(forKey: keyCode)
-            if heldKeys.isEmpty && mods.isEmpty {
+            heldKeyCodes.remove(keyCode)
+            if heldKeyCodes.isEmpty && mods.isEmpty {
                 chordDisplayed = false
             }
-            overlay.keyUp(hasHeldKeys: !heldKeys.isEmpty || !mods.isEmpty, modifiers: mods,
+            overlay.keyUp(hasHeldKeys: !heldKeyCodes.isEmpty || !mods.isEmpty, modifiers: mods,
                           appearance: cachedAppearance)
         case .flagsChanged:
             guard let keyLabel = ScreenKeyKeyLabels.modifier(for: keyCode) else { break }
@@ -410,14 +402,14 @@ final class ScreenKeyDisplay: NSObject {
                                     appearance: cachedAppearance)
                 }
             } else {
-                if mods.isEmpty && heldKeys.isEmpty {
+                if mods.isEmpty && heldKeyCodes.isEmpty {
                     chordDisplayed = false
                 }
                 if !chordDisplayed, cachedMode.includes(flags), !mods.isEmpty {
                     overlay.keyDown(tokens: mods, isModifierOnly: true, modifiers: mods,
                                     appearance: cachedAppearance)
                 } else {
-                    overlay.keyUp(hasHeldKeys: !heldKeys.isEmpty || (!chordDisplayed && !mods.isEmpty),
+                    overlay.keyUp(hasHeldKeys: !heldKeyCodes.isEmpty || (!chordDisplayed && !mods.isEmpty),
                                   modifiers: mods, appearance: cachedAppearance)
                 }
             }
@@ -468,8 +460,9 @@ final class ScreenKeyDisplay: NSObject {
     }
 
     private func clearTransientState() {
-        heldKeys.removeAll(keepingCapacity: false)
+        heldKeyCodes.removeAll(keepingCapacity: false)
         chordDisplayed = false
+        pendingEnabledNotice = false
     }
 
     private func publishStatus() {
