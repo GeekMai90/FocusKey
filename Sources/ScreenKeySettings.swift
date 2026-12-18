@@ -1,7 +1,7 @@
 /**
  * [INPUT]: ScreenKeyPreferences、Input Monitoring 状态、分布式状态通知、onOpenGeneralSettings 导航回调与 SwiftUI 原生控件
  * [OUTPUT]: 原生 macOS Grouped Form 版本的 ScreenKeySettingsFormView 与 ScreenKeySettingsStore（无独立开/关开关，提供单行可清空键帽快捷键、样式与显示设置及未授权前往通用页引导）
- * [POS]: 直接读写 ScreenKeyPreferences 且不在按键显示页发起权限请求（通用页为设置界面中输入监控唯一手动管理入口；菜单栏开启 toggle() 在未授权时仍可触发系统请求）；页面可见期间轮询权限状态并订阅分布式通知
+ * [POS]: 直接读写 ScreenKeyPreferences 且不在按键显示页发起权限请求（通用页为设置界面中输入监控唯一手动管理入口；菜单栏开启 toggle() 在未授权时仍可触发系统请求）；1 秒权限轮询仅在页面可见期（onAppear/onDisappear）启停，分布式通知订阅自 Store init 持续至 deinit（由 SettingsController 持有）
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
 import AppKit
