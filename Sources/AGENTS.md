@@ -3,7 +3,7 @@
 > 成员清单
 > FocusKey.swift: AppEntry 一次性迁移旧应用、默认热键与聚焦偏好，空清单也持久化。菜单栏与 --settings-window 子进程交接应用热键并核验父进程，支持 --system-options / --about / --section 直达对应分区与管道分区/更新指令，采用全尺寸内容透明标题栏与 unified 样式承载 SwiftUI 液态玻璃设置窗口；菜单栏进程持有按键映射、屏幕键显示及全局切换热键，状态菜单显示按键显示开关和授权等待状态。
 > SettingsShell.swift: 定义五分区 SettingsSection（通用、快捷启动、按键映射、按键显示、关于，含 System Settings 风格彩色连续圆角 SF Symbol 图标与侧边栏搜索关键词；按键映射保留“键盘增强/改键”搜索别名，通用不含更新关键词）、通用分组行标签、权限状态徽章，以及基于 #available(macOS 26.0, *) 的原生 .buttonStyle(.glass)/GlassEffectContainer 兼容封装。
-> SettingsController.swift: 继承 NSHostingController 托管 SwiftUI NavigationSplitView，在 macOS 26 Tahoe 呈现加宽浮动内嵌式液态玻璃侧边栏（不含顶部应用身份块）与胶囊搜索栏；通过 macOS 26 原生 ToolbarSpacer(.flexible)（旧版用空 Spacer）保持统一 NSToolbar 常驻，避免无操作按钮分区卸载工具栏引起窗口圆角、侧边栏 inset 与标题栏塌陷，仅快捷启动显示「添加应用」按钮且无常驻刷新按钮；快捷启动页使用 Grouped Form 列表展示「应用/快捷键/聚焦/启用」对齐表头、缓存图标、复用的 Hyper/Meh 键帽录制器、聚焦与启用开关及移除确认，菜单栏更新检查直达「关于」页，协调五分区刷新与热键录制生命周期。
+> SettingsController.swift: 继承 NSHostingController 托管 SwiftUI NavigationSplitView，在 macOS 26 Tahoe 呈现加宽浮动内嵌式液态玻璃侧边栏（不含顶部应用身份块）与胶囊搜索栏；通过 macOS 26 原生 ToolbarSpacer(.flexible)（旧版用空 Spacer）保持统一 NSToolbar 常驻，避免无操作按钮分区卸载工具栏引起窗口圆角、侧边栏 inset 与标题栏塌陷，仅快捷启动显示「添加应用」按钮且无常驻刷新按钮；快捷启动页使用 Grouped Form 列表展示「应用/快捷键/聚焦输入框/启用」对齐表头、缓存图标、复用的 Hyper/Meh 键帽录制器、聚焦与启用开关及移除确认，菜单栏更新检查直达「关于」页，协调五分区刷新与热键录制生命周期。
 > AboutSettingsView.swift: 提供 FocusKey 自有原生 Grouped Form「关于」页面，展示居中应用图标、名称、版本/构建号、真实产品说明、复用 SystemOptionsStore 的软件更新入口以及真实 GitHub 项目/发行页/Issues/MIT 协议链接。
 > ScreenKeyDisplay.swift: 以独立 listen-only event tap 按需读取 keyDown/keyUp/flagsChanged 及可选鼠标键；仅启用且 Input Monitoring 已授权时创建 tap，安全输入、权限撤销或停用时销毁 tap 并清除短暂状态。按当前键盘布局生成标签，经内存接口交给浮层，不记录字符。
 > ScreenKeyOverlay.swift: 以非激活浮动 NSPanel 绘制 Default、Minimal、Svelte 三种样式，响应按键与可选鼠标点击，支持拖动、位置偏好、颜色/字号和停留淡出；淡出结束清空文本，只持久化窗口坐标。

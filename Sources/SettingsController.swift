@@ -346,7 +346,7 @@ struct SettingsRootView: View {
 private enum LauncherColumns {
     static let spacing: CGFloat = 12
     static let shortcutWidth: CGFloat = 126
-    static let focusWidth: CGFloat = 52
+    static let focusWidth: CGFloat = 68
     static let enabledWidth: CGFloat = 52
     static let menuWidth: CGFloat = 22
 }
@@ -389,16 +389,6 @@ struct LauncherSettingsPage: View {
                         )
                     }
                 }
-            } header: {
-                HStack {
-                    Text("已配置应用")
-                    Spacer()
-                    if !store.rows.isEmpty {
-                        Text("\(store.rows.count) 项")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                }
             } footer: {
                 Text("点击快捷键胶囊录制全局组合键，按 Esc 取消录制。ChatGPT、豆包与微信可单独开启呼出后自动聚焦输入框。")
             }
@@ -415,7 +405,9 @@ private struct LauncherHeaderRowView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             Text("快捷键")
                 .frame(width: LauncherColumns.shortcutWidth, alignment: .center)
-            Text("聚焦")
+            Text("聚焦输入框")
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
                 .frame(width: LauncherColumns.focusWidth, alignment: .center)
                 .help("呼出应用时自动聚焦输入框")
             Text("启用")
@@ -474,11 +466,6 @@ private struct LauncherAppRowView: View {
                             .lineLimit(1)
                             .truncationMode(.tail)
                             .help(row.error)
-                    } else if row.supportsFocus {
-                        Text(row.focusEnabled ? "呼出时自动聚焦输入框" : "支持输入框自动聚焦")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
                     }
                 }
             }
