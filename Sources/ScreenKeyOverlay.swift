@@ -6,6 +6,12 @@
  */
 import AppKit
 
+enum ScreenKeyNoticeTone {
+    case active
+    case inactive
+    case warning
+}
+
 final class ScreenKeyOverlay: NSObject, NSWindowDelegate {
     private let panel: ScreenKeyPanel
     private let display = ScreenKeyOverlayView(frame: .zero)
@@ -16,6 +22,7 @@ final class ScreenKeyOverlay: NSObject, NSWindowDelegate {
     private var appearance = ScreenKeyPreferences.appearance
     private var currentTokens = [String]()
     private var currentModifiers = [String]()
+    private var currentNotice: (text: String, tone: ScreenKeyNoticeTone)?
     private var isModifierPreview = false
     private var isProgrammaticFrameUpdate = false
 
@@ -56,6 +63,7 @@ final class ScreenKeyOverlay: NSObject, NSWindowDelegate {
 
     func keyDown(tokens: [String], isModifierOnly: Bool, modifiers: [String], appearance: ScreenKeyAppearance) {
         self.appearance = appearance
+        currentNotice = nil
         currentTokens = tokens
         currentModifiers = modifiers
         isModifierPreview = isModifierOnly
@@ -63,6 +71,18 @@ final class ScreenKeyOverlay: NSObject, NSWindowDelegate {
         applyStateAndResize()
         present()
         scheduleFade(appearance)
+    }
+
+    func showNotice(_ text: String, tone: ScreenKeyNoticeTone, appearance: ScreenKeyAppearance) {
+        self.appearance = appearance
+        currentTokens.removeAll(keepingCapacity: false)
+        currentModifiers.removeAll(keepingCapacity: false)
+        isModifierPreview = false
+        currentNotice = (text: text, tone: tone)
+        display.displayAppearance = appearance
+        applyStateAndResize()
+        present()
+        scheduleNoticeFade(returnToSvelte: tone == .active && appearance.visualizer == .svelte)
     }
 
     func keyUp(hasHeldKeys: Bool, modifiers: [String], appearance: ScreenKeyAppearance) {
@@ -98,8 +118,9 @@ final class ScreenKeyOverlay: NSObject, NSWindowDelegate {
         svelteFadeWork = nil
         currentTokens.removeAll(keepingCapacity: false)
         currentModifiers.removeAll(keepingCapacity: false)
+        currentNotice = nil
         isModifierPreview = false
-        display.state = ScreenKeyOverlayState(visualizer: appearance.visualizer, tokens: [], modifiers: [])
+        display.state = ScreenKeyOverlayState(visualizer: appearance.visualizer, tokens: [], modifiers: [], notice: nil)
         display.needsDisplay = true
         panel.orderOut(nil)
     }
@@ -111,11 +132,12 @@ final class ScreenKeyOverlay: NSObject, NSWindowDelegate {
     }
 
     private func applyStateAndResize() {
-        let state = ScreenKeyOverlayState(visualizer: appearance.visualizer, tokens: currentTokens, modifiers: currentModifiers)
+        let state = ScreenKeyOverlayState(visualizer: appearance.visualizer, tokens: currentTokens,
+                                          modifiers: currentModifiers, notice: currentNotice)
         display.state = state
         let layout = display.preferredLayout(for: state, appearance: appearance)
         let targetSize = layout.size
-        updateBackdrop(size: targetSize, cornerRadius: layout.cornerRadius)
+        updateBackdrop(size: targetSize, cornerRadius: layout.cornerRadius, forceBackdrop: currentNotice != nil)
         if panel.frame.size != targetSize {
             resizePreservingAnchor(to: targetSize)
         }
@@ -123,8 +145,8 @@ final class ScreenKeyOverlay: NSObject, NSWindowDelegate {
     }
 
     // --- macOS 26 原生 NSGlassEffectView 液态玻璃底板，macOS 14/15 平滑回退 NSVisualEffectView ---
-    private func updateBackdrop(size: NSSize, cornerRadius: CGFloat) {
-        let wantsBackdrop = appearance.bezelEnabled || appearance.visualizer == .svelte
+    private func updateBackdrop(size: NSSize, cornerRadius: CGFloat, forceBackdrop: Bool = false) {
+        let wantsBackdrop = forceBackdrop || appearance.bezelEnabled || appearance.visualizer == .svelte
         let rect = NSRect(origin: .zero, size: size)
 
         guard wantsBackdrop else {
@@ -216,6 +238,30 @@ final class ScreenKeyOverlay: NSObject, NSWindowDelegate {
         panel.orderFrontRegardless()
     }
 
+    private func scheduleNoticeFade(returnToSvelte: Bool) {
+        generation &+= 1
+        let currentGeneration = generation
+        fadeWork?.cancel()
+        svelteFadeWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.generation == currentGeneration else { return }
+            if returnToSvelte {
+                self.currentNotice = nil
+                self.applyStateAndResize()
+                return
+            }
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0.28
+                self.panel.animator().alphaValue = 0
+            } completionHandler: { [weak self] in
+                guard let self, self.generation == currentGeneration else { return }
+                self.clear()
+            }
+        }
+        fadeWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.95, execute: work)
+    }
+
     private func scheduleFade(_ appearance: ScreenKeyAppearance) {
         if appearance.visualizer == .svelte {
             generation &+= 1
@@ -224,7 +270,8 @@ final class ScreenKeyOverlay: NSObject, NSWindowDelegate {
             let work = DispatchWorkItem { [weak self] in
                 guard let self, self.generation == currentGeneration else { return }
                 self.currentTokens.removeAll(keepingCapacity: false)
-                self.display.state = ScreenKeyOverlayState(visualizer: .svelte, tokens: [], modifiers: self.currentModifiers)
+                self.display.state = ScreenKeyOverlayState(visualizer: .svelte, tokens: [],
+                                                           modifiers: self.currentModifiers, notice: nil)
                 self.display.needsDisplay = true
             }
             svelteFadeWork = work
@@ -278,6 +325,7 @@ private struct ScreenKeyOverlayState {
     let visualizer: ScreenKeyVisualizer
     let tokens: [String]
     let modifiers: [String]
+    let notice: (text: String, tone: ScreenKeyNoticeTone)?
 }
 
 private final class ScreenKeyOverlayView: NSView {
@@ -287,7 +335,7 @@ private final class ScreenKeyOverlayView: NSView {
     }
 
     var displayAppearance = ScreenKeyPreferences.appearance
-    var state = ScreenKeyOverlayState(visualizer: .default, tokens: [], modifiers: [])
+    var state = ScreenKeyOverlayState(visualizer: .default, tokens: [], modifiers: [], notice: nil)
 
     override var isFlipped: Bool { true }
     override var mouseDownCanMoveWindow: Bool { true }
@@ -338,6 +386,13 @@ private final class ScreenKeyOverlayView: NSView {
     }
 
     func preferredLayout(for state: ScreenKeyOverlayState, appearance: ScreenKeyAppearance) -> LayoutSpec {
+        if let notice = state.notice {
+            let font = NSFont.systemFont(ofSize: 14.5, weight: .medium)
+            let measured = (notice.text as NSString).size(withAttributes: [.font: font])
+            let width = ceil(measured.width + 16 + 8 + 32) // 左侧状态点(8) + 间距(8) + 两侧留白(32)
+            let height: CGFloat = 40
+            return LayoutSpec(size: NSSize(width: max(128, width), height: height), cornerRadius: height / 2)
+        }
         switch state.visualizer {
         case .default:
             let metrics = keycapMetrics(for: state.tokens, appearance: appearance)
@@ -366,6 +421,11 @@ private final class ScreenKeyOverlayView: NSView {
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
         let bounds = self.bounds
+
+        if let notice = state.notice {
+            drawNotice(notice.text, tone: notice.tone, in: bounds)
+            return
+        }
 
         switch state.visualizer {
         case .default:
@@ -423,6 +483,32 @@ private final class ScreenKeyOverlayView: NSView {
             attributed.draw(at: drawPoint)
             x += width + metrics.gap
         }
+    }
+
+    private func drawNotice(_ text: String, tone: ScreenKeyNoticeTone, in bounds: NSRect) {
+        let font = NSFont.systemFont(ofSize: 14.5, weight: .medium)
+        let textAttrs: [NSAttributedString.Key: Any] = [
+            .font: font,
+            .foregroundColor: displayAppearance.textColor
+        ]
+        let textSize = (text as NSString).size(withAttributes: textAttrs)
+        let dotSize: CGFloat = 8
+        let gap: CGFloat = 8
+        let totalWidth = dotSize + gap + textSize.width
+        let startX = round(bounds.midX - totalWidth / 2)
+
+        let dotColor: NSColor
+        switch tone {
+        case .active: dotColor = .systemGreen
+        case .inactive: dotColor = displayAppearance.textColor.withAlphaComponent(0.45)
+        case .warning: dotColor = .systemOrange
+        }
+        let dotRect = NSRect(x: startX, y: round(bounds.midY - dotSize / 2), width: dotSize, height: dotSize)
+        dotColor.setFill()
+        NSBezierPath(ovalIn: dotRect).fill()
+
+        let textOrigin = NSPoint(x: startX + dotSize + gap, y: round(bounds.midY - textSize.height / 2))
+        (text as NSString).draw(at: textOrigin, withAttributes: textAttrs)
     }
 
     private func drawCenteredText(_ string: String, in rect: NSRect, size: CGFloat, weight: NSFont.Weight) {

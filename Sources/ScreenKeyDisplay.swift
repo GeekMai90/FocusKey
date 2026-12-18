@@ -179,6 +179,7 @@ final class ScreenKeyDisplay: NSObject {
     private let overlay = ScreenKeyOverlay()
     private var heldKeys = [Int: String]()
     private var chordDisplayed = false
+    private var pendingToggleFeedback: Bool?
     private var stopped = false
     private var previousSecureInput = IsSecureEventInputEnabled()
     private var cachedEnabled = false
@@ -223,11 +224,15 @@ final class ScreenKeyDisplay: NSObject {
             ScreenKeyPreferences.setEnabled(false, requestPermission: false)
             return
         }
-        ScreenKeyPreferences.setEnabled(!ScreenKeyPreferences.enabled)
+        let next = !ScreenKeyPreferences.enabled
+        pendingToggleFeedback = next
+        ScreenKeyPreferences.setEnabled(next)
     }
 
     @objc func reload() {
         guard !stopped else { return }
+        let toggleFeedback = pendingToggleFeedback
+        pendingToggleFeedback = nil
         shortcut.refresh()
         cachedEnabled = ScreenKeyPreferences.enabled
         cachedMode = ScreenKeyPreferences.mode
@@ -239,16 +244,25 @@ final class ScreenKeyDisplay: NSObject {
         guard cachedEnabled else {
             stopPermissionTimer()
             removeTap()
-            overlay.clear()
             clearTransientState()
+            if toggleFeedback == false {
+                overlay.showNotice("按键屏幕显示关闭", tone: .inactive, appearance: cachedAppearance)
+            } else {
+                overlay.clear()
+            }
             publishStatus()
             return
         }
         startPermissionTimerIfNeeded()
         guard previousPermission == .granted, !previousSecureInput else {
             removeTap()
-            overlay.clear()
             clearTransientState()
+            if toggleFeedback == true {
+                let text = previousSecureInput ? "安全输入期间已暂停" : "需要输入监控权限"
+                overlay.showNotice(text, tone: .warning, appearance: cachedAppearance)
+            } else {
+                overlay.clear()
+            }
             publishStatus()
             return
         }
@@ -257,8 +271,12 @@ final class ScreenKeyDisplay: NSObject {
             publishStatus()
             return
         }
-        overlay.configure(cachedAppearance)
-        if cachedAppearance.visualizer == .svelte { overlay.showSvelteIfNeeded() }
+        if toggleFeedback == true {
+            overlay.showNotice("按键屏幕显示开启", tone: .active, appearance: cachedAppearance)
+        } else {
+            overlay.configure(cachedAppearance)
+            if cachedAppearance.visualizer == .svelte { overlay.showSvelteIfNeeded() }
+        }
         publishStatus()
     }
 
