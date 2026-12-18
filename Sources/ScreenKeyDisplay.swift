@@ -163,7 +163,7 @@ final class ScreenKeyDisplay: NSObject {
     private var shortcut = ScreenKeyToggleShortcut()
     private let overlay = ScreenKeyOverlay()
     private var heldKeys = [Int: String]()
-    private var pressedModifierCodes = Set<Int>()
+    private var chordDisplayed = false
     private var stopped = false
     private var previousSecureInput = IsSecureEventInputEnabled()
 
@@ -309,50 +309,83 @@ final class ScreenKeyDisplay: NSObject {
         }
         let keyCode = Int(event.getIntegerValueField(.keyboardEventKeycode))
         let flags = event.flags
+        let mods = modifierLabels(flags)
         switch type {
         case .keyDown:
-            let label = ScreenKeyKeyLabels.label(for: keyCode, flags: flags)
-            if ScreenKeyPreferences.mode.includes(flags) {
-                heldKeys[keyCode] = label
-                overlay.keyDown(label, held: visibleHeldLabels, modifiers: modifierLabels(flags),
-                                appearance: ScreenKeyPreferences.appearance)
-            }
+            guard ScreenKeyPreferences.mode.includes(flags) else { break }
+            let keyLabel = ScreenKeyKeyLabels.label(for: keyCode, flags: flags)
+            let tokens = buildChordTokens(keyCode: keyCode, keyLabel: keyLabel, flags: flags, modifiers: mods)
+            heldKeys[keyCode] = keyLabel
+            chordDisplayed = true
+            overlay.keyDown(tokens: tokens, isModifierOnly: false, modifiers: mods,
+                            appearance: ScreenKeyPreferences.appearance)
         case .keyUp:
             heldKeys.removeValue(forKey: keyCode)
-            overlay.keyUp(held: visibleHeldLabels, modifiers: modifierLabels(flags),
+            if heldKeys.isEmpty && mods.isEmpty {
+                chordDisplayed = false
+            }
+            overlay.keyUp(hasHeldKeys: !heldKeys.isEmpty || !mods.isEmpty, modifiers: mods,
                           appearance: ScreenKeyPreferences.appearance)
         case .flagsChanged:
-            let keyLabel = ScreenKeyKeyLabels.modifier(for: keyCode)
-            guard let keyLabel else { break }
-            if pressedModifierCodes.contains(keyCode) {
-                pressedModifierCodes.remove(keyCode)
-                heldKeys.removeValue(forKey: keyCode)
+            guard let keyLabel = ScreenKeyKeyLabels.modifier(for: keyCode) else { break }
+            let active = isModifierActive(keyCode: keyCode, flags: flags)
+            if active {
+                var preview = mods
+                if (keyCode == 57 || keyCode == 63) && !preview.contains(keyLabel) {
+                    preview.append(keyLabel)
+                }
+                if ScreenKeyPreferences.mode.includes(flags), !preview.isEmpty {
+                    chordDisplayed = false
+                    overlay.keyDown(tokens: preview, isModifierOnly: true, modifiers: mods,
+                                    appearance: ScreenKeyPreferences.appearance)
+                }
             } else {
-                pressedModifierCodes.insert(keyCode)
-                if ScreenKeyPreferences.mode.includes(flags) { heldKeys[keyCode] = keyLabel }
-            }
-            if ScreenKeyPreferences.mode.includes(flags), pressedModifierCodes.contains(keyCode) {
-                overlay.keyDown(keyLabel, held: visibleHeldLabels, modifiers: modifierLabels(flags),
-                                appearance: ScreenKeyPreferences.appearance)
-            } else {
-                overlay.keyUp(held: visibleHeldLabels, modifiers: modifierLabels(flags),
-                              appearance: ScreenKeyPreferences.appearance)
+                if mods.isEmpty && heldKeys.isEmpty {
+                    chordDisplayed = false
+                }
+                if !chordDisplayed, ScreenKeyPreferences.mode.includes(flags), !mods.isEmpty {
+                    overlay.keyDown(tokens: mods, isModifierOnly: true, modifiers: mods,
+                                    appearance: ScreenKeyPreferences.appearance)
+                } else {
+                    overlay.keyUp(hasHeldKeys: !heldKeys.isEmpty || (!chordDisplayed && !mods.isEmpty),
+                                  modifiers: mods, appearance: ScreenKeyPreferences.appearance)
+                }
             }
         case .leftMouseDown, .rightMouseDown, .otherMouseDown:
             guard ScreenKeyPreferences.mouseClicks else { break }
-            let label = type == .leftMouseDown ? "鼠标左键" : (type == .rightMouseDown ? "鼠标右键" : "鼠标中键")
-            overlay.mouseClick(label, modifiers: modifierLabels(flags), appearance: ScreenKeyPreferences.appearance)
+            let clickLabel = type == .leftMouseDown ? "左键" : (type == .rightMouseDown ? "右键" : "中键")
+            let tokens = mods + [clickLabel]
+            chordDisplayed = true
+            overlay.mouseClick(tokens: tokens, modifiers: mods, appearance: ScreenKeyPreferences.appearance)
         default:
             break
         }
     }
 
-    private var visibleHeldLabels: [String] {
-        heldKeys.keys.sorted {
-            let firstIsModifier = ScreenKeyKeyLabels.modifier(for: $0) != nil
-            let secondIsModifier = ScreenKeyKeyLabels.modifier(for: $1) != nil
-            return firstIsModifier != secondIsModifier ? firstIsModifier : $0 < $1
-        }.compactMap { heldKeys[$0] }
+    private func buildChordTokens(keyCode: Int, keyLabel: String, flags: CGEventFlags, modifiers: [String]) -> [String] {
+        let hasPrimaryModifier = !flags.intersection([.maskCommand, .maskControl, .maskAlternate]).isEmpty
+        if hasPrimaryModifier {
+            return modifiers + [keyLabel]
+        }
+        if flags.contains(.maskShift) {
+            if ScreenKeyPreferences.mode == .modified || ScreenKeyKeyLabels.isSpecialOrFunctionKey(keyCode) {
+                return ["⇧", keyLabel]
+            }
+            return [keyLabel]
+        }
+        return [keyLabel]
+    }
+
+    private func isModifierActive(keyCode: Int, flags: CGEventFlags) -> Bool {
+        switch keyCode {
+        case 54, 55: return flags.contains(.maskCommand)
+        case 56, 60: return flags.contains(.maskShift)
+        case 58, 61: return flags.contains(.maskAlternate)
+        case 59, 62: return flags.contains(.maskControl)
+        case 57: return flags.contains(.maskAlphaShift)
+        case 63: return flags.contains(.maskSecondaryFn)
+        default: return false
+        }
     }
 
     private func modifierLabels(_ flags: CGEventFlags) -> [String] {
@@ -366,7 +399,7 @@ final class ScreenKeyDisplay: NSObject {
 
     private func clearTransientState() {
         heldKeys.removeAll(keepingCapacity: false)
-        pressedModifierCodes.removeAll(keepingCapacity: false)
+        chordDisplayed = false
     }
 
     private func publishStatus() {
@@ -401,30 +434,35 @@ enum ScreenKeyKeyLabels {
         }
     }
 
+    static func isSpecialOrFunctionKey(_ code: Int) -> Bool {
+        special[code] != nil || functionKey(code) != nil
+    }
+
     static func label(for code: Int, flags: CGEventFlags) -> String {
         if let value = special[code] { return value }
+        if let fn = functionKey(code) { return fn }
         guard let source = TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue(),
               let data = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData) else {
-            return functionKey(code) ?? "按键"
+            return "按键"
         }
         let layout = unsafeBitCast(data, to: CFData.self)
         guard let bytes = CFDataGetBytePtr(layout) else {
-            return functionKey(code) ?? "按键"
+            return "按键"
         }
         let pointer = UnsafeRawPointer(bytes).assumingMemoryBound(to: UCKeyboardLayout.self)
         var deadKeyState: UInt32 = 0
         var length = 0
         var characters = [UniChar](repeating: 0, count: 8)
+        let hasChordModifier = !flags.intersection([.maskCommand, .maskControl, .maskAlternate]).isEmpty
         let shiftActive = flags.contains(.maskShift) || flags.contains(.maskAlphaShift)
-        let modifiers = UInt32((shiftActive ? shiftKey : 0)
-            | (flags.contains(.maskAlternate) ? optionKey : 0)) >> 8
+        let modifiers: UInt32 = hasChordModifier ? 0 : UInt32(shiftActive ? shiftKey : 0) >> 8
         let status = UCKeyTranslate(pointer, UInt16(code), UInt16(kUCKeyActionDown), modifiers,
                                     UInt32(LMGetKbdType()), OptionBits(kUCKeyTranslateNoDeadKeysMask),
                                     &deadKeyState, characters.count, &length, &characters)
-        guard status == noErr, length > 0 else { return functionKey(code) ?? "按键" }
+        guard status == noErr, length > 0 else { return "按键" }
         let value = String(utf16CodeUnits: characters, count: Int(length))
-        guard value.rangeOfCharacter(from: .controlCharacters) == nil else { return functionKey(code) ?? "按键" }
-        return value
+        guard value.rangeOfCharacter(from: .controlCharacters) == nil else { return "按键" }
+        return hasChordModifier ? value.uppercased() : value
     }
 
     private static func functionKey(_ code: Int) -> String? {

@@ -393,11 +393,24 @@ final class ScreenKeySettingsStore: ObservableObject {
     @Published var fade: Double = 0.35
     @Published var toggleModifiers: UInt32 = UInt32(controlKey | optionKey | cmdKey)
     @Published var toggleKey: UInt32 = UInt32(kVK_ANSI_K)
+    @Published var recordingShortcut = false
+    @Published var shortcutError = ""
     @Published var permission: ScreenKeyPermission = .unknown
     @Published var secureInputEnabled = false
     @Published var shortcutMessage = ""
 
     private var permissionTimer: Timer?
+    private var shortcutMonitor: Any?
+
+    var toggleShortcutLabel: String {
+        var text = ""
+        if toggleModifiers & UInt32(controlKey) != 0 { text += "⌃" }
+        if toggleModifiers & UInt32(optionKey) != 0 { text += "⌥" }
+        if toggleModifiers & UInt32(shiftKey) != 0 { text += "⇧" }
+        if toggleModifiers & UInt32(cmdKey) != 0 { text += "⌘" }
+        let keyLabel = ScreenKeyKeyLabels.label(for: Int(toggleKey), flags: []).uppercased()
+        return text + keyLabel
+    }
 
     init() {
         refresh()
@@ -407,8 +420,54 @@ final class ScreenKeySettingsStore: ObservableObject {
     }
 
     deinit {
+        stopRecordingToggleShortcut()
         stopPermissionPolling()
         DistributedNotificationCenter.default().removeObserver(self)
+    }
+
+    func toggleShortcutRecording() {
+        if recordingShortcut {
+            stopRecordingToggleShortcut()
+            return
+        }
+        shortcutError = ""
+        shortcutMessage = ""
+        recordingShortcut = true
+        shortcutMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self else { return event }
+            if event.keyCode == 53 {
+                self.stopRecordingToggleShortcut()
+                return nil
+            }
+            let flags = event.modifierFlags
+            let modDefs: [(NSEvent.ModifierFlags, Int)] = [
+                (.control, controlKey), (.option, optionKey), (.shift, shiftKey), (.command, cmdKey)
+            ]
+            let active = modDefs.filter { flags.contains($0.0) }
+            guard !flags.intersection([.control, .option, .command]).isEmpty,
+                  let key = event.characters(byApplyingModifiers: [])?.uppercased(),
+                  key.utf8.count == 1,
+                  let byte = key.utf8.first,
+                  (65...90).contains(byte) || (48...57).contains(byte) else {
+                self.shortcutError = "请按 ⌃、⌥ 或 ⌘ 加字母或数字，可叠加 ⇧"
+                return nil
+            }
+            let code = UInt32(event.keyCode)
+            let modifiers = UInt32(active.reduce(0) { $0 | $1.1 })
+            self.stopRecordingToggleShortcut()
+            self.setToggleShortcut(key: code, modifiers: modifiers)
+            return nil
+        }
+    }
+
+    func stopRecordingToggleShortcut() {
+        if let shortcutMonitor {
+            NSEvent.removeMonitor(shortcutMonitor)
+        }
+        shortcutMonitor = nil
+        if recordingShortcut {
+            recordingShortcut = false
+        }
     }
 
     func startPermissionPolling() {
@@ -508,8 +567,9 @@ final class ScreenKeySettingsStore: ObservableObject {
     func setToggleShortcut(key: UInt32, modifiers: UInt32) {
         toggleKey = key
         toggleModifiers = modifiers
+        shortcutError = ""
         ScreenKeyPreferences.saveToggleShortcut(key: key, modifiers: modifiers)
-        shortcutMessage = "全局切换快捷键已保存；仅保留所选键位与修饰键。"
+        shortcutMessage = "全局切换快捷键已更新。"
     }
 }
 
@@ -641,36 +701,40 @@ struct ScreenKeySettingsFormView: View {
             }
 
             Section {
-                Picker(
-                    "修饰键",
-                    selection: Binding(
-                        get: { store.toggleModifiers },
-                        set: { store.setToggleShortcut(key: store.toggleKey, modifiers: $0) }
-                    )
-                ) {
-                    ForEach(ScreenKeySettingsStore.modifierChoices, id: \.value) { choice in
-                        Text(choice.title).tag(choice.value)
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("全局切换快捷键")
+                            .font(.body)
+                            .foregroundStyle(.primary)
+                        if !store.shortcutError.isEmpty {
+                            Text(store.shortcutError)
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                        } else {
+                            Text("按下快捷键快速开启或关闭屏幕键显示")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
                     }
-                }
-
-                Picker(
-                    "按键",
-                    selection: Binding(
-                        get: { store.toggleKey },
-                        set: { store.setToggleShortcut(key: $0, modifiers: store.toggleModifiers) }
+                    Spacer(minLength: 12)
+                    ShortcutCapsRepresentable(
+                        appName: "屏幕键显示",
+                        title: store.recordingShortcut ? "按下组合键…" : store.toggleShortcutLabel,
+                        tooltip: store.toggleShortcutLabel + " · 点击录制新组合，按 Esc 取消",
+                        onClick: {
+                            store.toggleShortcutRecording()
+                        }
                     )
-                ) {
-                    ForEach(ScreenKeyKeyLabels.shortcutKeys, id: \.0) { item in
-                        Text(item.1).tag(item.0)
-                    }
+                    .frame(width: 126, height: 32)
                 }
             } header: {
-                Text("全局切换快捷键")
+                Text("快捷键")
             } footer: {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("• 组合选择：仅保存所选修饰键与键码，不额外监听本地键盘。")
+                    Text("• 录制方式：点击右侧快捷键胶囊即可录制全局组合键，按 Esc 取消。")
+                    Text("• 隐私保护：仅保存所选键码与修饰键，不记录其他输入。")
                     if !store.shortcutMessage.isEmpty {
-                        Text("• 已保存：全局切换快捷键已更新。")
+                        Text("• 已保存：\(store.shortcutMessage)")
                     }
                 }
             }
@@ -678,6 +742,9 @@ struct ScreenKeySettingsFormView: View {
         .formStyle(.grouped)
         .scrollContentBackground(.hidden)
         .onAppear { store.startPermissionPolling() }
-        .onDisappear { store.stopPermissionPolling() }
+        .onDisappear {
+            store.stopRecordingToggleShortcut()
+            store.stopPermissionPolling()
+        }
     }
 }

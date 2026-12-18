@@ -143,6 +143,7 @@ final class SettingsAppStore: ObservableObject {
         for app in apps where app.id != bundleID {
             app.shortcut.stop()
         }
+        screenKey.stopRecordingToggleShortcut()
     }
 
     func cancelUpdate() {
@@ -547,73 +548,5 @@ private struct LauncherAppRowView: View {
             .help("试用呼出或移除应用")
         }
         .padding(.vertical, 3)
-    }
-}
-
-// --- 复用既有 Hyper/Meh 键帽绘制与录制点击交互 ---
-private struct ShortcutCapsRepresentable: NSViewRepresentable {
-    let appName: String
-    let title: String
-    let tooltip: String
-    let onClick: () -> Void
-
-    func makeCoordinator() -> Coordinator {
-        Coordinator(onClick: onClick)
-    }
-
-    func makeNSView(context: Context) -> ShortcutCaps {
-        let button = ShortcutCaps(frame: NSRect(x: 0, y: 0, width: 126, height: 32))
-        button.isBordered = false
-        button.target = context.coordinator
-        button.action = #selector(Coordinator.clicked)
-        return button
-    }
-
-    func updateNSView(_ button: ShortcutCaps, context: Context) {
-        context.coordinator.onClick = onClick
-        if button.title != title {
-            button.title = title
-            button.needsDisplay = true
-        }
-        button.toolTip = tooltip
-        button.setAccessibilityLabel(appName + " 快捷键 " + title)
-    }
-
-    final class Coordinator: NSObject {
-        var onClick: () -> Void
-        init(onClick: @escaping () -> Void) { self.onClick = onClick }
-        @objc func clicked() { onClick() }
-    }
-}
-
-private final class ShortcutCaps: NSButton {
-    override func draw(_ dirtyRect: NSRect) {
-        let recording = title.hasPrefix("按下")
-        let prompt = recording || title == "录制快捷键"
-        let parts: [String]
-        if prompt { parts = [title] }
-        else if title.hasPrefix("⌃⌥⇧⌘") { parts = ["Hyper", String(title.dropFirst(4))] }
-        else if title.hasPrefix("⌃⌥⇧") { parts = ["Meh", String(title.dropFirst(3))] }
-        else { parts = title.map(String.init) }
-        let widths: [CGFloat] = parts.map { prompt ? 120 : ($0 == "Hyper" ? 54 : ($0 == "Meh" ? 42 : 22)) }
-        var x = round((bounds.width - widths.reduce(0, +) - CGFloat(parts.count - 1) * 3) / 2)
-        let ink = recording ? NSColor.controlAccentColor : NSColor.labelColor
-        let font = NSFont.systemFont(ofSize: prompt ? 12 : 13, weight: .medium)
-        let fill = ink.withAlphaComponent(isHighlighted || recording ? 0.14 : 0.065)
-        let stroke = ink.withAlphaComponent(0.14)
-        let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: ink]
-        for (part, width) in zip(parts, widths) {
-            let rect = NSRect(x: x, y: 3, width: width, height: 25)
-            x += width + 3
-            let path = NSBezierPath(roundedRect: rect.insetBy(dx: 0.5, dy: 0.5), xRadius: 7, yRadius: 7)
-            fill.setFill()
-            path.fill()
-            stroke.setStroke()
-            path.lineWidth = 0.6
-            path.stroke()
-            let text = NSAttributedString(string: part, attributes: attrs)
-            let size = text.size()
-            text.draw(at: NSPoint(x: rect.midX - size.width / 2, y: rect.midY - size.height / 2))
-        }
     }
 }

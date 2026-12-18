@@ -1,31 +1,25 @@
 /**
- * [INPUT]: 按键显示服务的短暂标签、修饰键状态与外观偏好
- * [OUTPUT]: 可拖动、非激活且跨空间显示的 Default/Minimal/Svelte 原生浮层
- * [POS]: 独占所有屏幕文本生命周期，淡出结束即清空字符和按键标签，只持久化浮层坐标
+ * [INPUT]: 按键显示服务的组合键标签数组、修饰键状态与外观偏好
+ * [OUTPUT]: 可拖动、非激活、内容自适应紧致尺寸的 Default/Minimal/Svelte 原生浮层
+ * [POS]: 独占所有屏幕文本生命周期，淡出结束即清空字符和按键标签，只持久化用户拖动后的浮层坐标
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
 import AppKit
 
 final class ScreenKeyOverlay: NSObject, NSWindowDelegate {
-    private struct TimedLabel {
-        let value: String
-        let time: TimeInterval
-    }
-
     private let panel: ScreenKeyPanel
     private let display = ScreenKeyOverlayView(frame: .zero)
     private var fadeWork: DispatchWorkItem?
+    private var svelteFadeWork: DispatchWorkItem?
     private var generation: UInt64 = 0
     private var appearance = ScreenKeyPreferences.appearance
-    private var currentLabel = ""
-    private var defaultHistory = ""
-    private var history = [TimedLabel]()
-    private var heldKeys = [String]()
-    private var modifiers = [String]()
-    private var svelteFadeWork: DispatchWorkItem?
+    private var currentTokens = [String]()
+    private var currentModifiers = [String]()
+    private var isModifierPreview = false
+    private var isProgrammaticFrameUpdate = false
 
     override init() {
-        panel = ScreenKeyPanel(contentRect: NSRect(x: 0, y: 0, width: 420, height: 74),
+        panel = ScreenKeyPanel(contentRect: NSRect(x: 0, y: 0, width: 120, height: 52),
                                styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         super.init()
         panel.contentView = display
@@ -48,74 +42,55 @@ final class ScreenKeyOverlay: NSObject, NSWindowDelegate {
         let timingChanged = self.appearance.linger != appearance.linger || self.appearance.fade != appearance.fade
         self.appearance = appearance
         display.displayAppearance = appearance
-        display.state = ScreenKeyOverlayState(visualizer: appearance.visualizer, history: defaultHistory,
-                                             current: currentLabel, held: heldKeys, modifiers: modifiers)
-        let size = panelSize(for: appearance.visualizer, label: currentLabel)
-        if panel.frame.size != size {
-            panel.setContentSize(size)
-        }
-        display.frame = NSRect(origin: .zero, size: size)
-        display.needsDisplay = true
+        applyStateAndResize()
         if appearance.visualizer == .svelte {
             showSvelteIfNeeded()
-        } else if previousVisualizer == .svelte, currentLabel.isEmpty, heldKeys.isEmpty {
+        } else if previousVisualizer == .svelte, currentTokens.isEmpty {
             panel.orderOut(nil)
-        } else if previousVisualizer != appearance.visualizer, !currentLabel.isEmpty || !defaultHistory.isEmpty {
+        } else if previousVisualizer != appearance.visualizer, !currentTokens.isEmpty {
             scheduleFade(appearance)
-        } else if timingChanged, !currentLabel.isEmpty || !defaultHistory.isEmpty {
+        } else if timingChanged, !currentTokens.isEmpty {
             scheduleFade(appearance)
         }
     }
 
-    func keyDown(_ label: String, held: [String], modifiers: [String], appearance: ScreenKeyAppearance) {
-        self.modifiers = modifiers
-        heldKeys = held
-        currentLabel = label
-        configure(appearance)
-        switch appearance.visualizer {
-        case .default:
-            let now = ProcessInfo.processInfo.systemUptime
-            history.removeAll { now - $0.time > appearance.linger }
-            history.append(TimedLabel(value: label, time: now))
-            while history.reduce(0, { $0 + $1.value.count }) > 120 { history.removeFirst() }
-            defaultHistory = history.map(\.value).joined(separator: "   ")
-        case .minimal:
-            defaultHistory = ""
-        case .svelte:
-            defaultHistory = ""
-        }
-        display.state = ScreenKeyOverlayState(visualizer: appearance.visualizer, history: defaultHistory,
-                                             current: currentLabel, held: heldKeys, modifiers: self.modifiers)
+    func keyDown(tokens: [String], isModifierOnly: Bool, modifiers: [String], appearance: ScreenKeyAppearance) {
+        self.appearance = appearance
+        currentTokens = tokens
+        currentModifiers = modifiers
+        isModifierPreview = isModifierOnly
+        display.displayAppearance = appearance
+        applyStateAndResize()
         present()
-        scheduleFade(appearance)
-    }
-
-    func keyUp(held: [String], modifiers: [String], appearance: ScreenKeyAppearance) {
-        heldKeys = held
-        self.modifiers = modifiers
-        configure(appearance)
-        display.state = ScreenKeyOverlayState(visualizer: appearance.visualizer, history: defaultHistory,
-                                             current: currentLabel, held: heldKeys, modifiers: modifiers)
-        if appearance.visualizer == .minimal, !held.isEmpty {
-            present()
-        } else if appearance.visualizer == .svelte {
-            present()
+        if !isModifierOnly {
             scheduleFade(appearance)
-        } else if !held.isEmpty {
-            present()
         } else {
             scheduleFade(appearance)
         }
     }
 
-    func mouseClick(_ label: String, modifiers: [String], appearance: ScreenKeyAppearance) {
-        keyDown(label, held: [], modifiers: modifiers, appearance: appearance)
+    func keyUp(hasHeldKeys: Bool, modifiers: [String], appearance: ScreenKeyAppearance) {
+        self.appearance = appearance
+        currentModifiers = modifiers
+        display.displayAppearance = appearance
+        if appearance.visualizer == .svelte {
+            applyStateAndResize()
+            present()
+            scheduleFade(appearance)
+            return
+        }
+        if !hasHeldKeys || !isModifierPreview {
+            scheduleFade(appearance)
+        }
+    }
+
+    func mouseClick(tokens: [String], modifiers: [String], appearance: ScreenKeyAppearance) {
+        keyDown(tokens: tokens, isModifierOnly: false, modifiers: modifiers, appearance: appearance)
     }
 
     func showSvelteIfNeeded() {
         guard appearance.visualizer == .svelte else { return }
-        display.state = ScreenKeyOverlayState(visualizer: .svelte, history: "", current: currentLabel,
-                                             held: heldKeys, modifiers: modifiers)
+        applyStateAndResize()
         present()
     }
 
@@ -125,19 +100,47 @@ final class ScreenKeyOverlay: NSObject, NSWindowDelegate {
         fadeWork = nil
         svelteFadeWork?.cancel()
         svelteFadeWork = nil
-        currentLabel = ""
-        defaultHistory = ""
-        history.removeAll(keepingCapacity: false)
-        heldKeys.removeAll(keepingCapacity: false)
-        modifiers.removeAll(keepingCapacity: false)
-        display.state = ScreenKeyOverlayState(visualizer: appearance.visualizer, history: "", current: "",
-                                             held: [], modifiers: [])
+        currentTokens.removeAll(keepingCapacity: false)
+        currentModifiers.removeAll(keepingCapacity: false)
+        isModifierPreview = false
+        display.state = ScreenKeyOverlayState(visualizer: appearance.visualizer, tokens: [], modifiers: [])
+        display.needsDisplay = true
         panel.orderOut(nil)
     }
 
     func windowDidMove(_ notification: Notification) {
+        guard !isProgrammaticFrameUpdate else { return }
         let origin = panel.frame.origin
         UserDefaults.standard.set([origin.x, origin.y], forKey: "screenKey.position")
+    }
+
+    private func applyStateAndResize() {
+        let state = ScreenKeyOverlayState(visualizer: appearance.visualizer, tokens: currentTokens, modifiers: currentModifiers)
+        display.state = state
+        let targetSize = display.preferredSize(for: state, appearance: appearance)
+        if panel.frame.size != targetSize {
+            resizePreservingAnchor(to: targetSize)
+        }
+        display.frame = NSRect(origin: .zero, size: targetSize)
+        display.needsDisplay = true
+    }
+
+    private func resizePreservingAnchor(to targetSize: NSSize) {
+        let oldFrame = panel.frame
+        let screen = NSScreen.screens.first { $0.frame.intersects(oldFrame) } ?? NSScreen.main ?? NSScreen.screens.first
+        let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1200, height: 800)
+        var newOrigin = oldFrame.origin
+        // 靠右放置时右对齐扩展，居中时中心扩展，靠左时左对齐扩展
+        let relativeX = (oldFrame.midX - visible.minX) / max(visible.width, 1)
+        if relativeX > 0.65 {
+            newOrigin.x = oldFrame.maxX - targetSize.width
+        } else if relativeX > 0.35 {
+            newOrigin.x = round(oldFrame.midX - targetSize.width / 2)
+        }
+        let nextFrame = clamp(NSRect(origin: newOrigin, size: targetSize), to: visible)
+        isProgrammaticFrameUpdate = true
+        panel.setFrame(nextFrame, display: true)
+        isProgrammaticFrameUpdate = false
     }
 
     private func present() {
@@ -155,16 +158,14 @@ final class ScreenKeyOverlay: NSObject, NSWindowDelegate {
             svelteFadeWork?.cancel()
             let work = DispatchWorkItem { [weak self] in
                 guard let self, self.generation == currentGeneration else { return }
-                self.currentLabel = ""
-                self.display.state = ScreenKeyOverlayState(visualizer: .svelte, history: "", current: "",
-                                                           held: self.heldKeys, modifiers: self.modifiers)
+                self.currentTokens.removeAll(keepingCapacity: false)
+                self.display.state = ScreenKeyOverlayState(visualizer: .svelte, tokens: [], modifiers: self.currentModifiers)
                 self.display.needsDisplay = true
             }
             svelteFadeWork = work
             DispatchQueue.main.asyncAfter(deadline: .now() + appearance.linger + appearance.fade, execute: work)
             return
         }
-        if appearance.visualizer == .minimal, !heldKeys.isEmpty { return }
         generation &+= 1
         let currentGeneration = generation
         fadeWork?.cancel()
@@ -182,15 +183,6 @@ final class ScreenKeyOverlay: NSObject, NSWindowDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + appearance.linger, execute: work)
     }
 
-    private func panelSize(for visualizer: ScreenKeyVisualizer, label: String) -> NSSize {
-        switch visualizer {
-        case .default: return NSSize(width: 420, height: max(64, appearance.fontSize + 28))
-        case .minimal: return NSSize(width: max(160, min(540, CGFloat(max(label.count, 4)) * appearance.fontSize * 0.72 + 36)),
-                                     height: appearance.fontSize + 30)
-        case .svelte: return NSSize(width: 300, height: 110)
-        }
-    }
-
     private func placeInitially() {
         let stored = UserDefaults.standard.array(forKey: "screenKey.position") as? [CGFloat]
         let savedPoint = stored.flatMap { $0.count == 2 ? NSPoint(x: $0[0], y: $0[1]) : nil }
@@ -199,7 +191,9 @@ final class ScreenKeyOverlay: NSObject, NSWindowDelegate {
         let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1200, height: 800)
         let point = savedPoint ?? NSPoint(x: visible.minX + 28, y: visible.minY + 36)
         let frame = NSRect(origin: point, size: panel.frame.size)
+        isProgrammaticFrameUpdate = true
         panel.setFrame(clamp(frame, to: visible), display: false)
+        isProgrammaticFrameUpdate = false
     }
 
     private func clamp(_ frame: NSRect, to visible: NSRect) -> NSRect {
@@ -217,74 +211,200 @@ private final class ScreenKeyPanel: NSPanel {
 
 private struct ScreenKeyOverlayState {
     let visualizer: ScreenKeyVisualizer
-    let history: String
-    let current: String
-    let held: [String]
+    let tokens: [String]
     let modifiers: [String]
 }
 
 private final class ScreenKeyOverlayView: NSView {
     var displayAppearance = ScreenKeyPreferences.appearance
-    var state = ScreenKeyOverlayState(visualizer: .default, history: "", current: "", held: [], modifiers: [])
+    var state = ScreenKeyOverlayState(visualizer: .default, tokens: [], modifiers: [])
 
     override var isFlipped: Bool { true }
     override var mouseDownCanMoveWindow: Bool { true }
 
+    private struct KeycapMetrics {
+        let fontSize: CGFloat
+        let chipHeight: CGFloat
+        let chipRadius: CGFloat
+        let gap: CGFloat
+        let padX: CGFloat
+        let padY: CGFloat
+        let outerRadius: CGFloat
+        let widths: [CGFloat]
+        let totalSize: NSSize
+    }
+
+    private func keycapMetrics(for tokens: [String], appearance: ScreenKeyAppearance) -> KeycapMetrics {
+        let fontSize = max(14, round(appearance.fontSize * 0.68))
+        let font = NSFont.systemFont(ofSize: fontSize, weight: .semibold)
+        let attrs: [NSAttributedString.Key: Any] = [.font: font]
+        let chipHeight = ceil(fontSize * 1.48)
+        let chipRadius = max(6, round(chipHeight * 0.24))
+        let gap = max(5, round(fontSize * 0.26))
+        let padX = max(9, round(fontSize * 0.42))
+        let padY = max(7, round(fontSize * 0.34))
+        let outerRadius = chipRadius + padY
+
+        let displayTokens = tokens.isEmpty ? ["⌘"] : tokens
+        let widths: [CGFloat] = displayTokens.map { token in
+            let measured = (token as NSString).size(withAttributes: attrs).width
+            let minWidth = token.count <= 1 ? chipHeight : chipHeight + 10
+            return max(minWidth, ceil(measured + fontSize * 0.68))
+        }
+        let chipsWidth = widths.reduce(0, +) + CGFloat(max(0, widths.count - 1)) * gap
+        let totalWidth = min(460, ceil(chipsWidth + padX * 2 + 2))
+        let totalHeight = ceil(chipHeight + padY * 2 + 2)
+        return KeycapMetrics(
+            fontSize: fontSize,
+            chipHeight: chipHeight,
+            chipRadius: chipRadius,
+            gap: gap,
+            padX: padX,
+            padY: padY,
+            outerRadius: outerRadius,
+            widths: widths,
+            totalSize: NSSize(width: totalWidth, height: totalHeight)
+        )
+    }
+
+    func preferredSize(for state: ScreenKeyOverlayState, appearance: ScreenKeyAppearance) -> NSSize {
+        switch state.visualizer {
+        case .default:
+            return keycapMetrics(for: state.tokens, appearance: appearance).totalSize
+        case .minimal:
+            let text = joinedMinimalText(state.tokens)
+            let fontSize = max(15, round(appearance.fontSize * 0.74))
+            let attrs: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: fontSize, weight: .semibold)]
+            let measured = (text.isEmpty ? "⌘" : text as NSString).size(withAttributes: attrs)
+            let padX = max(14, round(fontSize * 0.68))
+            let padY = max(8, round(fontSize * 0.38))
+            let width = max(64, min(380, ceil(measured.width + padX * 2 + 2)))
+            let height = ceil(max(measured.height, fontSize * 1.2) + padY * 2 + 2)
+            return NSSize(width: width, height: height)
+        case .svelte:
+            return NSSize(width: 212, height: 86)
+        }
+    }
+
+    private func joinedMinimalText(_ tokens: [String]) -> String {
+        guard !tokens.isEmpty else { return "" }
+        let hasLongWord = tokens.contains { $0.count > 1 }
+        return tokens.joined(separator: hasLongWord ? " " : "")
+    }
+
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
         let bounds = self.bounds.insetBy(dx: 1, dy: 1)
-        if displayAppearance.bezelEnabled || state.visualizer == .svelte {
-            let bezel = NSBezierPath(roundedRect: bounds, xRadius: 14, yRadius: 14)
-            (state.visualizer == .svelte ? NSColor(calibratedWhite: 0.06, alpha: 0.88) : displayAppearance.bezelColor).setFill()
-            bezel.fill()
-        }
+
         switch state.visualizer {
         case .default:
-            drawText(state.history, in: bounds.insetBy(dx: 16, dy: 8), size: displayAppearance.fontSize, weight: .semibold)
+            let metrics = keycapMetrics(for: state.tokens, appearance: displayAppearance)
+            drawBezel(in: bounds, radius: metrics.outerRadius, forceBezel: false)
+            guard !state.tokens.isEmpty else { return }
+            drawKeycaps(state.tokens, metrics: metrics, in: bounds)
+
         case .minimal:
-            drawText((state.held.isEmpty ? state.current : state.held.joined(separator: "  ")),
-                     in: bounds.insetBy(dx: 14, dy: 8),
-                     size: displayAppearance.fontSize, weight: .bold)
+            let radius = min(bounds.height / 2, 14)
+            drawBezel(in: bounds, radius: radius, forceBezel: false)
+            let text = joinedMinimalText(state.tokens)
+            guard !text.isEmpty else { return }
+            let fontSize = max(15, round(displayAppearance.fontSize * 0.74))
+            drawCenteredText(text, in: bounds.insetBy(dx: 12, dy: 6), size: fontSize, weight: .semibold)
+
         case .svelte:
-            drawText(state.current, in: NSRect(x: bounds.minX + 12, y: bounds.minY + 10,
-                     width: bounds.width - 24, height: 48), size: max(20, displayAppearance.fontSize * 0.72), weight: .semibold)
+            drawBezel(in: bounds, radius: 14, forceBezel: true)
+            let primary = state.tokens.filter { !["⌃", "⌥", "⇧", "⌘"].contains($0) }.joined(separator: " ")
+            let topText = primary.isEmpty ? state.tokens.joined() : primary
+            if !topText.isEmpty {
+                drawCenteredText(topText, in: NSRect(x: bounds.minX + 10, y: bounds.minY + 8,
+                                                     width: bounds.width - 20, height: 34),
+                                 size: max(18, min(26, round(displayAppearance.fontSize * 0.65))), weight: .semibold)
+            }
             drawSvelteModifiers(in: bounds)
         }
     }
 
-    private func drawText(_ string: String, in rect: NSRect, size: CGFloat, weight: NSFont.Weight) {
+    private func drawBezel(in rect: NSRect, radius: CGFloat, forceBezel: Bool) {
+        guard displayAppearance.bezelEnabled || forceBezel else { return }
+        let path = NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius)
+        let fill = forceBezel ? NSColor(calibratedWhite: 0.08, alpha: 0.90) : displayAppearance.bezelColor
+        fill.setFill()
+        path.fill()
+
+        let rim = NSColor(calibratedWhite: 1, alpha: 0.16)
+        rim.setStroke()
+        path.lineWidth = 0.75
+        path.stroke()
+    }
+
+    private func drawKeycaps(_ tokens: [String], metrics: KeycapMetrics, in bounds: NSRect) {
+        let font = NSFont.systemFont(ofSize: metrics.fontSize, weight: .semibold)
+        let textAttrs: [NSAttributedString.Key: Any] = [
+            .font: font,
+            .foregroundColor: displayAppearance.textColor
+        ]
+        let chipsWidth = metrics.widths.reduce(0, +) + CGFloat(max(0, metrics.widths.count - 1)) * metrics.gap
+        var x = round(bounds.midX - chipsWidth / 2)
+        let y = round(bounds.midY - metrics.chipHeight / 2)
+
+        let chipFill = displayAppearance.textColor.withAlphaComponent(0.11)
+        let chipStroke = displayAppearance.textColor.withAlphaComponent(0.20)
+
+        for (token, width) in zip(tokens, metrics.widths) {
+            let chipRect = NSRect(x: x, y: y, width: width, height: metrics.chipHeight)
+            let path = NSBezierPath(roundedRect: chipRect.insetBy(dx: 0.5, dy: 0.5),
+                                    xRadius: metrics.chipRadius, yRadius: metrics.chipRadius)
+            chipFill.setFill()
+            path.fill()
+            chipStroke.setStroke()
+            path.lineWidth = 0.75
+            path.stroke()
+
+            let attributed = NSAttributedString(string: token, attributes: textAttrs)
+            let textSize = attributed.size()
+            let drawPoint = NSPoint(
+                x: round(chipRect.midX - textSize.width / 2),
+                y: round(chipRect.midY - textSize.height / 2)
+            )
+            attributed.draw(at: drawPoint)
+            x += width + metrics.gap
+        }
+    }
+
+    private func drawCenteredText(_ string: String, in rect: NSRect, size: CGFloat, weight: NSFont.Weight) {
         guard !string.isEmpty else { return }
         let paragraph = NSMutableParagraphStyle()
         paragraph.alignment = .center
-        paragraph.lineBreakMode = .byTruncatingHead
+        paragraph.lineBreakMode = .byTruncatingMiddle
         let attributes: [NSAttributedString.Key: Any] = [
             .font: NSFont.systemFont(ofSize: size, weight: weight),
             .foregroundColor: displayAppearance.textColor,
-            .paragraphStyle: paragraph,
-            .shadow: NSShadow()
+            .paragraphStyle: paragraph
         ]
         let measured = (string as NSString).size(withAttributes: attributes)
-        let frame = NSRect(x: rect.minX, y: rect.midY - measured.height / 2,
-                           width: rect.width, height: max(measured.height + 4, size + 6))
+        let frame = NSRect(x: rect.minX, y: round(rect.midY - measured.height / 2),
+                           width: rect.width, height: ceil(measured.height + 2))
         (string as NSString).draw(in: frame, withAttributes: attributes)
     }
 
     private func drawSvelteModifiers(in bounds: NSRect) {
         let all = ["⌃", "⌥", "⇧", "⌘"]
-        let width = CGFloat(42)
-        let gap = CGFloat(13)
+        let width: CGFloat = 38
+        let height: CGFloat = 24
+        let gap: CGFloat = 8
         let total = width * CGFloat(all.count) + gap * CGFloat(all.count - 1)
-        var x = bounds.midX - total / 2
+        var x = round(bounds.midX - total / 2)
+        let y = bounds.maxY - height - 10
         for key in all {
             let active = state.modifiers.contains(key)
-            let rect = NSRect(x: x, y: bounds.maxY - 39, width: width, height: 27)
-            let pill = NSBezierPath(roundedRect: rect, xRadius: 7, yRadius: 7)
-            (active ? NSColor(calibratedWhite: 1, alpha: 0.9) : NSColor(calibratedWhite: 1, alpha: 0.14)).setFill()
+            let rect = NSRect(x: x, y: y, width: width, height: height)
+            let pill = NSBezierPath(roundedRect: rect, xRadius: 6, yRadius: 6)
+            (active ? NSColor(calibratedWhite: 1, alpha: 0.92) : NSColor(calibratedWhite: 1, alpha: 0.12)).setFill()
             pill.fill()
-            let color: NSColor = active ? NSColor(calibratedWhite: 0.08, alpha: 1) : displayAppearance.textColor
-            let attrs: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 16, weight: .semibold), .foregroundColor: color]
+            let color: NSColor = active ? NSColor(calibratedWhite: 0.08, alpha: 1) : displayAppearance.textColor.withAlphaComponent(0.7)
+            let attrs: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 14, weight: .semibold), .foregroundColor: color]
             let size = (key as NSString).size(withAttributes: attrs)
-            (key as NSString).draw(at: NSPoint(x: rect.midX - size.width / 2, y: rect.midY - size.height / 2), withAttributes: attrs)
+            (key as NSString).draw(at: NSPoint(x: round(rect.midX - size.width / 2), y: round(rect.midY - size.height / 2)), withAttributes: attrs)
             x += width + gap
         }
     }
