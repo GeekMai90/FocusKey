@@ -588,6 +588,33 @@ struct ScreenKeySettingsFormView: View {
                 }
                 .toggleStyle(.switch)
 
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("全局切换快捷键")
+                            .font(.body)
+                            .foregroundStyle(.primary)
+                        if !store.shortcutError.isEmpty {
+                            Text(store.shortcutError)
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                        } else {
+                            Text("点击右侧胶囊录制组合键，按 Esc 取消；仅保存键码与修饰键")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    Spacer(minLength: 12)
+                    ShortcutCapsRepresentable(
+                        appName: "屏幕键显示",
+                        title: store.recordingShortcut ? "按下组合键…" : store.toggleShortcutLabel,
+                        tooltip: store.toggleShortcutLabel + " · 点击录制新组合，按 Esc 取消",
+                        onClick: {
+                            store.toggleShortcutRecording()
+                        }
+                    )
+                    .frame(width: 126, height: 32)
+                }
+
                 if store.permission != .granted {
                     HStack(spacing: 12) {
                         SettingsRowLabel(
@@ -611,6 +638,9 @@ struct ScreenKeySettingsFormView: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("• 内存绘制：按键仅用于浮层展示，停留与淡出结束后立即清除。")
                     Text("• 自动暂停：安全输入、权限撤销或关闭开关时立即停止监听。")
+                    if !store.shortcutMessage.isEmpty {
+                        Text("• 已保存：\(store.shortcutMessage)")
+                    }
                 }
             }
 
@@ -698,45 +728,6 @@ struct ScreenKeySettingsFormView: View {
                 }
             } header: {
                 Text("外观与动效")
-            }
-
-            Section {
-                HStack(spacing: 12) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("全局切换快捷键")
-                            .font(.body)
-                            .foregroundStyle(.primary)
-                        if !store.shortcutError.isEmpty {
-                            Text(store.shortcutError)
-                                .font(.caption)
-                                .foregroundStyle(.orange)
-                        } else {
-                            Text("按下快捷键快速开启或关闭屏幕键显示")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    Spacer(minLength: 12)
-                    ShortcutCapsRepresentable(
-                        appName: "屏幕键显示",
-                        title: store.recordingShortcut ? "按下组合键…" : store.toggleShortcutLabel,
-                        tooltip: store.toggleShortcutLabel + " · 点击录制新组合，按 Esc 取消",
-                        onClick: {
-                            store.toggleShortcutRecording()
-                        }
-                    )
-                    .frame(width: 126, height: 32)
-                }
-            } header: {
-                Text("快捷键")
-            } footer: {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("• 录制方式：点击右侧快捷键胶囊即可录制全局组合键，按 Esc 取消。")
-                    Text("• 隐私保护：仅保存所选键码与修饰键，不记录其他输入。")
-                    if !store.shortcutMessage.isEmpty {
-                        Text("• 已保存：\(store.shortcutMessage)")
-                    }
-                }
             }
         }
         .formStyle(.grouped)
