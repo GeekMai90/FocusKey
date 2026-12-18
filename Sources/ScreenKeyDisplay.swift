@@ -1,7 +1,7 @@
 /**
- * [INPUT]: 用户显式启用状态（CFPreferences 权威读写 + 父子 --screen-key-ipc 管道四帧 fail-closed 同步）、Input Monitoring 授权、只读 Core Graphics 事件、输入源变化通知与 ScreenKeyOverlay
- * [OUTPUT]: 按需安装 listen-only 事件 tap、每事件前权威校验本地关闭门禁/跨进程状态/权限/安全输入、仅以键码集合追踪按压状态并把短暂组合键交给浮层
- * [POS]: 菜单栏进程唯一的按键观察入口，服务层不保留任何按键字符；关闭时先发 FKD 锁门禁停 tap 清浮层，仅 CFPreferencesAppSynchronize 成功后发 FKC；仅明确开启且同步成功发 FKE 解锁，普通 FKR 不解锁；半帧 EOF 与 IPC 硬错误均 fail-closed；事件路径逐事件校验安全状态，无事件空闲期由应用切换通知与 0.25s best-effort idle polling（受 macOS/run-loop 调度影响）清理，停用或休眠时零定时唤醒
+ * [INPUT]: 用户显式启用状态（CFPreferences 权威读写 + 父子 --screen-key-ipc 管道五帧 fail-closed 同步 + SIGUSR1 回退信号）、Input Monitoring 授权、只读 Core Graphics 事件、输入源变化通知与 ScreenKeyOverlay
+ * [OUTPUT]: 按需安装 listen-only 事件 tap、每事件前权威校验本地不可逆通道故障/关闭门禁/跨进程状态/权限/安全输入、仅以键码集合追踪按压状态并把短暂组合键交给浮层
+ * [POS]: 菜单栏进程唯一的按键观察入口，服务层不保留任何按键字符；关闭先发 FKD 锁门禁停 tap 清浮层，仅 CFPreferencesAppSynchronize 成功后发 FKC，仅明确开启且同步+写管道成功发 FKE 解锁，普通 FKR 不解锁，正常退出发 FKB 区分预期与意外 EOF；FKD/FKC/FKE/FKR 写失败立即关闭管道并向已验父进程发 SIGUSR1 fail-closed 回退且向 UI 报未确认；畸形帧/半帧/意外空 EOF/硬错误触发 error-first 不可逆通道故障并清理；事件路径逐事件校验安全状态，无事件空闲期由应用切换通知与 0.25s best-effort idle polling 清理，停用或休眠时零定时唤醒
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
 import AppKit
@@ -81,6 +81,7 @@ enum ScreenKeySyncSignal {
     case disableCommitted
     case enabled
     case reload
+    case gracefulClose
 }
 
 enum ScreenKeyChannelEvent: Equatable {
@@ -88,23 +89,32 @@ enum ScreenKeyChannelEvent: Equatable {
     case disableCommitted
     case enabled
     case reload
+    case gracefulClose
     case channelError
 }
 
 enum ScreenKeySyncWriter {
     private static let enabled = CommandLine.arguments.contains("--screen-key-ipc")
     private static var configured = false
+    private static var writerBroken = false
+    private static var stdoutClosed = false
+    private static var gracefulCloseSent = false
     private static let disableFrame = Array("\u{1E}FKD\n".utf8)
     private static let disableCommitFrame = Array("\u{1E}FKC\n".utf8)
     private static let enableFrame = Array("\u{1E}FKE\n".utf8)
     private static let reloadFrame = Array("\u{1E}FKR\n".utf8)
+    private static let gracefulCloseFrame = Array("\u{1E}FKB\n".utf8)
 
     @discardableResult
     static func notifyParent(_ signal: ScreenKeySyncSignal) -> Bool {
         guard enabled else { return true }
+        guard !writerBroken else { return false }
         if !configured {
+            guard fcntl(STDOUT_FILENO, F_SETNOSIGPIPE, 1) >= 0 else {
+                writerBroken = true
+                return false
+            }
             configured = true
-            _ = fcntl(STDOUT_FILENO, F_SETNOSIGPIPE, 1)
         }
         let bytes: [UInt8]
         switch signal {
@@ -112,8 +122,9 @@ enum ScreenKeySyncWriter {
         case .disableCommitted: bytes = disableCommitFrame
         case .enabled: bytes = enableFrame
         case .reload: bytes = reloadFrame
+        case .gracefulClose: bytes = gracefulCloseFrame
         }
-        return bytes.withUnsafeBufferPointer { buffer in
+        let ok = bytes.withUnsafeBufferPointer { buffer in
             guard var base = buffer.baseAddress else { return false }
             var remaining = buffer.count
             while remaining > 0 {
@@ -129,6 +140,40 @@ enum ScreenKeySyncWriter {
             }
             return true
         }
+        if !ok {
+            writerBroken = true
+        }
+        return ok
+    }
+
+    static func notifyGracefulClose() {
+        guard enabled, !writerBroken, !gracefulCloseSent else { return }
+        gracefulCloseSent = true
+        _ = notifyParent(.gracefulClose)
+    }
+
+    static func triggerFailClosedFallback() {
+        guard enabled else { return }
+        writerBroken = true
+        if !stdoutClosed {
+            stdoutClosed = true
+            // Close stdout without FKB so the parent observes an unexpected EOF -> fail-closed.
+            _ = Darwin.close(STDOUT_FILENO)
+        }
+        if let parentPID = verifiedParentPID() {
+            // Directly notify the verified parent menu-bar process to fail-closed even if the pipe is broken.
+            _ = Darwin.kill(parentPID, SIGUSR1)
+        }
+    }
+
+    private static func verifiedParentPID() -> pid_t? {
+        guard let index = CommandLine.arguments.firstIndex(of: "--parent-pid"),
+              index + 1 < CommandLine.arguments.count,
+              let pid = pid_t(CommandLine.arguments[index + 1]),
+              ProcessIdentity.verifyParentMenuBarProcess(claimedParentPID: pid) else {
+            return nil
+        }
+        return pid
     }
 }
 
@@ -137,11 +182,14 @@ final class ScreenKeyParentChannel {
     private static let disableCommitFrame = Data("\u{1E}FKC\n".utf8)
     private static let enableFrame = Data("\u{1E}FKE\n".utf8)
     private static let reloadFrame = Data("\u{1E}FKR\n".utf8)
+    private static let gracefulCloseFrame = Data("\u{1E}FKB\n".utf8)
 
     private var readHandle: FileHandle?
     private var source: DispatchSourceRead?
     private var buffer = Data()
     private var onEvents: (([ScreenKeyChannelEvent]) -> Void)?
+    private var sawGracefulClose = false
+    private var failed = false
 
     deinit {
         close()
@@ -150,9 +198,12 @@ final class ScreenKeyParentChannel {
     @discardableResult
     func attach(handle: FileHandle, onEvents: @escaping ([ScreenKeyChannelEvent]) -> Void) -> Bool {
         close()
+        failed = false
+        sawGracefulClose = false
         let fd = handle.fileDescriptor
         let flags = fcntl(fd, F_GETFL)
         guard flags >= 0, fcntl(fd, F_SETFL, flags | O_NONBLOCK) >= 0 else {
+            failed = true
             try? handle.close()
             return false
         }
@@ -175,6 +226,10 @@ final class ScreenKeyParentChannel {
     }
 
     func drainEvents(closing: Bool = false) -> [ScreenKeyChannelEvent] {
+        if failed {
+            close()
+            return [.channelError]
+        }
         guard let handle = readHandle else { return [] }
         let fd = handle.fileDescriptor
         var chunk = [UInt8](repeating: 0, count: 256)
@@ -199,12 +254,16 @@ final class ScreenKeyParentChannel {
                 break
             }
         }
-        var events = consumeBufferedFrames()
+        let events = consumeBufferedFrames()
+        let malformed = events.contains(.channelError)
         let truncatedAtClose = (reachedEOF || closing) && !buffer.isEmpty
-        if hardError || truncatedAtClose {
-            events.append(.channelError)
+        let unexpectedEOF = (reachedEOF || closing) && !sawGracefulClose
+        if hardError || malformed || truncatedAtClose || unexpectedEOF {
+            failed = true
             close()
-        } else if events.contains(.channelError) || reachedEOF || closing {
+            return [.channelError]
+        }
+        if reachedEOF || closing {
             close()
         }
         return events
@@ -212,6 +271,11 @@ final class ScreenKeyParentChannel {
 
     func drainAndClose() -> [ScreenKeyChannelEvent] {
         drainEvents(closing: true)
+    }
+
+    func markFailedAndClose() {
+        failed = true
+        close()
     }
 
     func close() {
@@ -226,9 +290,14 @@ final class ScreenKeyParentChannel {
 
     private func consumeBufferedFrames() -> [ScreenKeyChannelEvent] {
         var events = [ScreenKeyChannelEvent]()
-        while let start = buffer.firstIndex(of: 0x1E) {
-            if start > buffer.startIndex {
-                buffer.removeSubrange(buffer.startIndex..<start)
+        while !buffer.isEmpty {
+            if sawGracefulClose {
+                buffer.removeAll(keepingCapacity: false)
+                return [.channelError]
+            }
+            guard buffer.first == 0x1E else {
+                buffer.removeAll(keepingCapacity: false)
+                return [.channelError]
             }
             guard buffer.count >= 5 else { break }
             let prefix = buffer.prefix(5)
@@ -244,13 +313,14 @@ final class ScreenKeyParentChannel {
             } else if prefix == Self.reloadFrame {
                 events.append(.reload)
                 buffer.removeFirst(5)
+            } else if prefix == Self.gracefulCloseFrame {
+                sawGracefulClose = true
+                events.append(.gracefulClose)
+                buffer.removeFirst(5)
             } else {
-                events.append(.channelError)
-                buffer.removeFirst(1)
+                buffer.removeAll(keepingCapacity: false)
+                return [.channelError]
             }
-        }
-        if buffer.firstIndex(of: 0x1E) == nil {
-            buffer.removeAll(keepingCapacity: false)
         }
         return events
     }
@@ -349,27 +419,45 @@ enum ScreenKeyPreferences {
 
     @discardableResult
     private static func synchronizeDisable() -> Bool {
-        // Fail-closed: deliver disable frame before potentially blocking CFPreferences sync,
-        // and send FKC only after CFPreferencesAppSynchronize succeeds and cfprefsd confirms enabled=false.
-        _ = ScreenKeySyncWriter.notifyParent(.disabled)
+        // Fail-closed: deliver FKD before potentially blocking CFPreferences sync.
+        // If FKD write fails, do NOT silently confirm disable or send FKC; trigger verified parent fallback.
+        guard ScreenKeySyncWriter.notifyParent(.disabled) else {
+            ScreenKeySyncWriter.triggerFailClosedFallback()
+            _ = CFPreferencesAppSynchronize(kCFPreferencesCurrentApplication)
+            notifyChanged()
+            return false
+        }
         let synced = CFPreferencesAppSynchronize(kCFPreferencesCurrentApplication)
         let committed = synced && !authoritativeState().enabled
-        if committed {
-            _ = ScreenKeySyncWriter.notifyParent(.disableCommitted)
+        guard committed else {
+            notifyChanged()
+            return false
+        }
+        guard ScreenKeySyncWriter.notifyParent(.disableCommitted) else {
+            ScreenKeySyncWriter.triggerFailClosedFallback()
+            notifyChanged()
+            return false
         }
         notifyChanged()
-        return committed
+        return true
     }
 
     @discardableResult
     private static func synchronizeEnable() -> Bool {
         // Explicit enable: send dedicated FKE only after CFPreferencesAppSynchronize succeeds
-        // and authoritative preferences confirm enabled=true; otherwise fail-closed back to disabled.
+        // and authoritative preferences confirm enabled=true; write or sync failure triggers fail-closed fallback.
         let synced = CFPreferencesAppSynchronize(kCFPreferencesCurrentApplication)
         let committed = synced && authoritativeState().enabled
-        if committed && ScreenKeySyncWriter.notifyParent(.enabled) {
+        if committed {
+            if ScreenKeySyncWriter.notifyParent(.enabled) {
+                notifyChanged()
+                return true
+            }
+            defaults.set(false, forKey: "screenKey.enabled")
+            ScreenKeySyncWriter.triggerFailClosedFallback()
+            _ = CFPreferencesAppSynchronize(kCFPreferencesCurrentApplication)
             notifyChanged()
-            return true
+            return false
         }
         defaults.set(false, forKey: "screenKey.enabled")
         _ = synchronizeDisable()
@@ -378,10 +466,12 @@ enum ScreenKeyPreferences {
 
     private static func synchronizeReload() {
         // Ordinary setting updates (style/mode/shortcut) flush first and send FKR,
-        // which never unlocks a parent disabledLatch.
+        // which never unlocks a parent disabledLatch. Write failure triggers fail-closed fallback.
         let synced = CFPreferencesAppSynchronize(kCFPreferencesCurrentApplication)
         if synced {
-            _ = ScreenKeySyncWriter.notifyParent(.reload)
+            if !ScreenKeySyncWriter.notifyParent(.reload) {
+                ScreenKeySyncWriter.triggerFailClosedFallback()
+            }
             notifyChanged()
         }
     }
@@ -417,6 +507,7 @@ final class ScreenKeyDisplay: NSObject {
     private var pendingEnabledNotice = false
     private var stopped = false
     private var disabledLatch = false
+    private var channelFailed = false
     private var previousSecureInput = IsSecureEventInputEnabled()
     private var cachedEnabled = false
     private var cachedMode = ScreenKeyPreferences.mode
@@ -424,13 +515,14 @@ final class ScreenKeyDisplay: NSObject {
     private var cachedAppearance = ScreenKeyPreferences.appearance
 
     var onStatusChange: (() -> Void)?
-    var isEnabled: Bool { !disabledLatch && ScreenKeyPreferences.enabled }
+    var isEnabled: Bool { !disabledLatch && !channelFailed && ScreenKeyPreferences.enabled }
     var permission: ScreenKeyPermission { ScreenKeyPermission.current }
     var isCapturing: Bool { tap.map(CFMachPortIsValid) ?? false }
 
     func start() {
         stopped = false
         disabledLatch = false
+        channelFailed = false
         shortcut.onToggle = { [weak self] in self?.toggle() }
         ScreenKeyKeyLabels.startObservingKeyboardLayout()
         DistributedNotificationCenter.default().addObserver(self, selector: #selector(reload),
@@ -462,7 +554,11 @@ final class ScreenKeyDisplay: NSObject {
         let attached = parentChannel.attach(handle: readHandle) { [weak self] events in
             self?.handleChannelEvents(events)
         }
-        if !attached {
+        if attached {
+            // Reset channelFailed for a newly attached healthy pipe; disabledLatch stays preserved
+            // so a latched state still requires an explicit verified enable (FKE or menu-bar toggle).
+            channelFailed = false
+        } else {
             failClosedFromChannelError()
         }
     }
@@ -474,6 +570,12 @@ final class ScreenKeyDisplay: NSObject {
         }
     }
 
+    func failClosedFromExternalFallback() {
+        guard !stopped else { return }
+        parentChannel.markFailedAndClose()
+        failClosedFromChannelError()
+    }
+
     private func handleChannelEvents(_ events: [ScreenKeyChannelEvent]) {
         guard !stopped else { return }
         if applyChannelEvents(events) {
@@ -483,6 +585,11 @@ final class ScreenKeyDisplay: NSObject {
 
     @discardableResult
     private func applyChannelEvents(_ events: [ScreenKeyChannelEvent]) -> Bool {
+        // Error-first: any channelError or prior irreversible channel failure overrides the entire batch.
+        if channelFailed || events.contains(.channelError) {
+            failClosedFromChannelError()
+            return false
+        }
         var needsReload = false
         for event in events {
             switch event {
@@ -516,9 +623,11 @@ final class ScreenKeyDisplay: NSObject {
                 if !disabledLatch {
                     needsReload = true
                 }
+            case .gracefulClose:
+                break
             case .channelError:
-                needsReload = false
                 failClosedFromChannelError()
+                return false
             }
         }
         return needsReload
@@ -539,6 +648,7 @@ final class ScreenKeyDisplay: NSObject {
     }
 
     private func failClosedFromChannelError() {
+        channelFailed = true
         disabledLatch = true
         forceTeardown(detachShortcut: true)
     }
@@ -550,18 +660,18 @@ final class ScreenKeyDisplay: NSObject {
             pendingEnabledNotice = false
             forceTeardown(detachShortcut: true)
             let committed = ScreenKeyPreferences.setEnabled(false, requestPermission: false)
-            if committed && !ScreenKeyPreferences.authoritativeState().enabled {
+            if committed && !ScreenKeyPreferences.authoritativeState().enabled && !channelFailed {
                 disabledLatch = false
             }
             return
         }
-        let next = !(state.enabled && !disabledLatch)
+        let next = !(state.enabled && !disabledLatch && !channelFailed)
         if !next {
             disabledLatch = true
             pendingEnabledNotice = false
             forceTeardown(detachShortcut: false)
             let committed = ScreenKeyPreferences.setEnabled(false)
-            if committed && !ScreenKeyPreferences.authoritativeState().enabled {
+            if committed && !ScreenKeyPreferences.authoritativeState().enabled && !channelFailed {
                 disabledLatch = false
             }
             return
@@ -573,6 +683,7 @@ final class ScreenKeyDisplay: NSObject {
             forceTeardown(detachShortcut: !ScreenKeyPreferences.authoritativeState().hasToggleShortcut)
             return
         }
+        channelFailed = false
         disabledLatch = false
         pendingEnabledNotice = true
         reload()
@@ -584,7 +695,7 @@ final class ScreenKeyDisplay: NSObject {
         if !channelEvents.isEmpty {
             _ = applyChannelEvents(channelEvents)
         }
-        if disabledLatch {
+        if disabledLatch || channelFailed {
             forceTeardown(detachShortcut: true)
             return
         }
@@ -656,8 +767,8 @@ final class ScreenKeyDisplay: NSObject {
     private func refreshPermissionState() {
         let current = ScreenKeyPermission.current
         let secure = IsSecureEventInputEnabled()
-        let enabledNow = !disabledLatch && ScreenKeyPreferences.enabled
-        if disabledLatch || current != previousPermission || secure != previousSecureInput || enabledNow != cachedEnabled {
+        let enabledNow = !disabledLatch && !channelFailed && ScreenKeyPreferences.enabled
+        if disabledLatch || channelFailed || current != previousPermission || secure != previousSecureInput || enabledNow != cachedEnabled {
             previousPermission = current
             previousSecureInput = secure
             reload()
@@ -710,7 +821,7 @@ final class ScreenKeyDisplay: NSObject {
     private func receive(_ type: CGEventType, _ event: CGEvent) {
         let channelEvents = parentChannel.drainEvents()
         let needsAsyncReload = !channelEvents.isEmpty && applyChannelEvents(channelEvents)
-        if disabledLatch {
+        if disabledLatch || channelFailed {
             if tap != nil {
                 forceTeardown(detachShortcut: true)
             } else {

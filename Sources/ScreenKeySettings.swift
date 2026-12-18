@@ -152,7 +152,15 @@ final class ScreenKeySettingsStore: ObservableObject {
 
     func setEnabled(_ value: Bool) {
         let committed = ScreenKeyPreferences.setEnabled(value, requestPermission: false)
-        enabled = value ? (committed && ScreenKeyPreferences.enabled) : false
+        let state = ScreenKeyPreferences.authoritativeState()
+        enabled = value ? (committed && state.enabled) : state.enabled
+        if committed {
+            shortcutError = ""
+        } else {
+            shortcutError = value
+                ? "启用失败：偏好同步或与后台通信失败，已保持关闭"
+                : "关闭未确认：与后台通信或偏好同步失败，已触发安全停用"
+        }
         refreshPermission()
     }
 
@@ -210,11 +218,18 @@ final class ScreenKeySettingsStore: ObservableObject {
 
     func clearToggleShortcut() {
         stopRecordingToggleShortcut()
-        toggleKey = nil
-        toggleModifiers = nil
-        enabled = false
-        shortcutError = ""
-        ScreenKeyPreferences.clearToggleShortcut()
+        let committed = ScreenKeyPreferences.clearToggleShortcut()
+        let state = ScreenKeyPreferences.authoritativeState()
+        let shortcut = ScreenKeyPreferences.toggleShortcut()
+        toggleKey = shortcut?.key
+        toggleModifiers = shortcut?.modifiers
+        enabled = state.enabled
+        if committed {
+            shortcutError = ""
+        } else {
+            shortcutError = "关闭未确认：与后台通信或偏好同步失败，已触发安全停用"
+        }
+        refreshPermission()
     }
 }
 

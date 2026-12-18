@@ -1,7 +1,7 @@
 /**
  * [INPUT]: FocusMark、用户应用清单、ChatApp 聚焦能力、KeyboardEngine、ScreenKeyDisplay、Updater、UpdateSwapper 和 SettingsController
  * [OUTPUT]: 菜单栏控制启动器与按键浮层，右键直达设置和更新；全尺寸内容透明标题栏与 unified 样式承载 SwiftUI 液态玻璃设置窗口；按需启动安全更新 helper
- * [POS]: 按键显示与按键映射由菜单栏进程分别持有，设置子进程通过共享偏好、启动参数与双向管道交接分区切换和屏幕键关闭/刷新同步信号
+ * [POS]: 按键显示与按键映射由菜单栏进程分别持有；设置子进程通过共享偏好、启动参数、双向管道（含正常退出 FKB 帧）及 SIGUSR1 fail-closed 回退信号交接分区切换和屏幕键同步状态
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
 import AppKit
@@ -32,6 +32,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuD
     private var updateMenuItem: NSMenuItem?
     private var screenKeyMenuItem: NSMenuItem?
     private var screenKey: ScreenKeyDisplay?
+    private var failClosedSignalSource: DispatchSourceSignal?
     var item: NSStatusItem!
     private var window: NSWindow?
     let menu = NSMenu()
@@ -66,6 +67,13 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuD
         screenKey = ScreenKeyDisplay()
         screenKey?.onStatusChange = { [weak self] in self?.refreshScreenKeyMenu() }
         screenKey?.start()
+        signal(SIGUSR1, SIG_IGN)
+        let signalSource = DispatchSource.makeSignalSource(signal: SIGUSR1, queue: .main)
+        signalSource.setEventHandler { [weak self] in
+            self?.screenKey?.failClosedFromExternalFallback()
+        }
+        signalSource.resume()
+        failClosedSignalSource = signalSource
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         item.button?.image = FocusMark.image
         item.button?.toolTip = "FocusKey"
@@ -196,7 +204,10 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuD
         (window?.contentViewController as? SettingsController)?.cancelUpdate()
         apps.forEach { $0.shortcut.stop() }
         window = nil
-        if settingsOnly { NSApp.terminate(nil) }
+        if settingsOnly {
+            ScreenKeySyncWriter.notifyGracefulClose()
+            NSApp.terminate(nil)
+        }
     }
 
     private func resolveParentPID() -> pid_t {
@@ -231,6 +242,11 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuD
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        if settingsOnly {
+            ScreenKeySyncWriter.notifyGracefulClose()
+        }
+        failClosedSignalSource?.cancel()
+        failClosedSignalSource = nil
         Updater.stopBackgroundChecks()
         screenKey?.stop()
         keyboard?.stop()
@@ -283,12 +299,13 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuD
         apps.forEach { $0.shortcut.detach() }
         panel = child
         control = pipe.fileHandleForWriting
-        screenKey?.attachSettingsChannel(syncPipe.fileHandleForReading)
         do {
             try child.run()
             try? syncPipe.fileHandleForWriting.close()
+            screenKey?.attachSettingsChannel(syncPipe.fileHandleForReading)
         } catch {
             try? syncPipe.fileHandleForWriting.close()
+            try? syncPipe.fileHandleForReading.close()
             child.terminationHandler = nil
             resumeShortcuts()
             NSAlert(error: error).runModal()
