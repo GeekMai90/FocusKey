@@ -1,7 +1,7 @@
 /**
- * [INPUT]: 用户显式启用状态、Input Monitoring 授权、只读 Core Graphics 事件与 ScreenKeyOverlay
- * [OUTPUT]: 按需安装 listen-only 事件 tap、映射当前键盘布局并把短暂事件交给浮层
- * [POS]: 菜单栏进程唯一的按键观察入口，权限/安全输入任一不满足时不创建 tap，字符只流向内存浮层
+ * [INPUT]: 用户显式启用状态、Input Monitoring 授权、只读 Core Graphics 事件、输入源变化通知与 ScreenKeyOverlay
+ * [OUTPUT]: 按需安装 listen-only 事件 tap、缓存键盘布局与外观偏好并把短暂组合键交给浮层
+ * [POS]: 菜单栏进程唯一的按键观察入口，停用时零后台定时器唤醒；权限/安全输入任一不满足时不创建 tap，字符只流向内存浮层
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
 import AppKit
@@ -181,6 +181,10 @@ final class ScreenKeyDisplay: NSObject {
     private var chordDisplayed = false
     private var stopped = false
     private var previousSecureInput = IsSecureEventInputEnabled()
+    private var cachedEnabled = false
+    private var cachedMode = ScreenKeyPreferences.mode
+    private var cachedMouseClicks = ScreenKeyPreferences.mouseClicks
+    private var cachedAppearance = ScreenKeyPreferences.appearance
 
     var onStatusChange: (() -> Void)?
     var isEnabled: Bool { ScreenKeyPreferences.enabled }
@@ -190,22 +194,22 @@ final class ScreenKeyDisplay: NSObject {
     func start() {
         stopped = false
         shortcut.onToggle = { [weak self] in self?.toggle() }
+        ScreenKeyKeyLabels.startObservingKeyboardLayout()
         DistributedNotificationCenter.default().addObserver(self, selector: #selector(reload),
             name: ScreenKeyPreferences.changed, object: nil)
-        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(pauseForSleep),
+        let workspaceCenter = NSWorkspace.shared.notificationCenter
+        workspaceCenter.addObserver(self, selector: #selector(pauseForSleep),
             name: NSWorkspace.willSleepNotification, object: nil)
-        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(reload),
+        workspaceCenter.addObserver(self, selector: #selector(reload),
             name: NSWorkspace.didWakeNotification, object: nil)
-        permissionTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
-            self?.refreshPermissionState()
-        }
+        workspaceCenter.addObserver(self, selector: #selector(checkPermissionOnWorkspaceChange),
+            name: NSWorkspace.didActivateApplicationNotification, object: nil)
         reload()
     }
 
     func stop() {
         stopped = true
-        permissionTimer?.invalidate()
-        permissionTimer = nil
+        stopPermissionTimer()
         DistributedNotificationCenter.default().removeObserver(self)
         NSWorkspace.shared.notificationCenter.removeObserver(self)
         shortcut.detach()
@@ -225,14 +229,23 @@ final class ScreenKeyDisplay: NSObject {
     @objc func reload() {
         guard !stopped else { return }
         shortcut.refresh()
-        guard ScreenKeyPreferences.enabled else {
+        cachedEnabled = ScreenKeyPreferences.enabled
+        cachedMode = ScreenKeyPreferences.mode
+        cachedMouseClicks = ScreenKeyPreferences.mouseClicks
+        cachedAppearance = ScreenKeyPreferences.appearance
+        previousPermission = ScreenKeyPermission.current
+        previousSecureInput = IsSecureEventInputEnabled()
+
+        guard cachedEnabled else {
+            stopPermissionTimer()
             removeTap()
             overlay.clear()
             clearTransientState()
             publishStatus()
             return
         }
-        guard ScreenKeyPermission.current == .granted, !IsSecureEventInputEnabled() else {
+        startPermissionTimerIfNeeded()
+        guard previousPermission == .granted, !previousSecureInput else {
             removeTap()
             overlay.clear()
             clearTransientState()
@@ -244,16 +257,36 @@ final class ScreenKeyDisplay: NSObject {
             publishStatus()
             return
         }
-        overlay.configure(ScreenKeyPreferences.appearance)
-        if ScreenKeyPreferences.visualizer == .svelte { overlay.showSvelteIfNeeded() }
+        overlay.configure(cachedAppearance)
+        if cachedAppearance.visualizer == .svelte { overlay.showSvelteIfNeeded() }
         publishStatus()
     }
 
     @objc private func pauseForSleep() {
+        stopPermissionTimer()
         removeTap()
         overlay.clear()
         clearTransientState()
         publishStatus()
+    }
+
+    @objc private func checkPermissionOnWorkspaceChange() {
+        guard cachedEnabled, !stopped else { return }
+        refreshPermissionState()
+    }
+
+    private func startPermissionTimerIfNeeded() {
+        guard permissionTimer == nil else { return }
+        let timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            self?.refreshPermissionState()
+        }
+        timer.tolerance = 0.3
+        permissionTimer = timer
+    }
+
+    private func stopPermissionTimer() {
+        permissionTimer?.invalidate()
+        permissionTimer = nil
     }
 
     private func refreshPermissionState() {
@@ -310,7 +343,7 @@ final class ScreenKeyDisplay: NSObject {
     }
 
     private func receive(_ type: CGEventType, _ event: CGEvent) {
-        guard ScreenKeyPreferences.enabled, ScreenKeyPermission.current == .granted else {
+        guard cachedEnabled, ScreenKeyPermission.current == .granted else {
             removeTap()
             overlay.clear()
             clearTransientState()
@@ -331,20 +364,20 @@ final class ScreenKeyDisplay: NSObject {
         let mods = modifierLabels(flags)
         switch type {
         case .keyDown:
-            guard ScreenKeyPreferences.mode.includes(flags) else { break }
+            guard cachedMode.includes(flags) else { break }
             let keyLabel = ScreenKeyKeyLabels.label(for: keyCode, flags: flags)
             let tokens = buildChordTokens(keyCode: keyCode, keyLabel: keyLabel, flags: flags, modifiers: mods)
             heldKeys[keyCode] = keyLabel
             chordDisplayed = true
             overlay.keyDown(tokens: tokens, isModifierOnly: false, modifiers: mods,
-                            appearance: ScreenKeyPreferences.appearance)
+                            appearance: cachedAppearance)
         case .keyUp:
             heldKeys.removeValue(forKey: keyCode)
             if heldKeys.isEmpty && mods.isEmpty {
                 chordDisplayed = false
             }
             overlay.keyUp(hasHeldKeys: !heldKeys.isEmpty || !mods.isEmpty, modifiers: mods,
-                          appearance: ScreenKeyPreferences.appearance)
+                          appearance: cachedAppearance)
         case .flagsChanged:
             guard let keyLabel = ScreenKeyKeyLabels.modifier(for: keyCode) else { break }
             let active = isModifierActive(keyCode: keyCode, flags: flags)
@@ -353,29 +386,29 @@ final class ScreenKeyDisplay: NSObject {
                 if (keyCode == 57 || keyCode == 63) && !preview.contains(keyLabel) {
                     preview.append(keyLabel)
                 }
-                if ScreenKeyPreferences.mode.includes(flags), !preview.isEmpty {
+                if cachedMode.includes(flags), !preview.isEmpty {
                     chordDisplayed = false
                     overlay.keyDown(tokens: preview, isModifierOnly: true, modifiers: mods,
-                                    appearance: ScreenKeyPreferences.appearance)
+                                    appearance: cachedAppearance)
                 }
             } else {
                 if mods.isEmpty && heldKeys.isEmpty {
                     chordDisplayed = false
                 }
-                if !chordDisplayed, ScreenKeyPreferences.mode.includes(flags), !mods.isEmpty {
+                if !chordDisplayed, cachedMode.includes(flags), !mods.isEmpty {
                     overlay.keyDown(tokens: mods, isModifierOnly: true, modifiers: mods,
-                                    appearance: ScreenKeyPreferences.appearance)
+                                    appearance: cachedAppearance)
                 } else {
                     overlay.keyUp(hasHeldKeys: !heldKeys.isEmpty || (!chordDisplayed && !mods.isEmpty),
-                                  modifiers: mods, appearance: ScreenKeyPreferences.appearance)
+                                  modifiers: mods, appearance: cachedAppearance)
                 }
             }
         case .leftMouseDown, .rightMouseDown, .otherMouseDown:
-            guard ScreenKeyPreferences.mouseClicks else { break }
+            guard cachedMouseClicks else { break }
             let clickLabel = type == .leftMouseDown ? "左键" : (type == .rightMouseDown ? "右键" : "中键")
             let tokens = mods + [clickLabel]
             chordDisplayed = true
-            overlay.mouseClick(tokens: tokens, modifiers: mods, appearance: ScreenKeyPreferences.appearance)
+            overlay.mouseClick(tokens: tokens, modifiers: mods, appearance: cachedAppearance)
         default:
             break
         }
@@ -387,7 +420,7 @@ final class ScreenKeyDisplay: NSObject {
             return modifiers + [keyLabel]
         }
         if flags.contains(.maskShift) {
-            if ScreenKeyPreferences.mode == .modified || ScreenKeyKeyLabels.isSpecialOrFunctionKey(keyCode) {
+            if cachedMode == .modified || ScreenKeyKeyLabels.isSpecialOrFunctionKey(keyCode) {
                 return ["⇧", keyLabel]
             }
             return [keyLabel]
@@ -428,11 +461,27 @@ final class ScreenKeyDisplay: NSObject {
 }
 
 enum ScreenKeyKeyLabels {
-    static let shortcutKeys: [(UInt32, String)] = [
-        0,1,2,3,4,5,6,7,8,9,11,12,13,14,15,16,17,18,19,20,21,22,23,25,26,28,29,
-        31,32,34,35,37,38,40,45,46
-    ].map { code in
-        (UInt32(code), label(for: code, flags: []).uppercased())
+    private static var cachedLayoutData: CFData?
+    private static var observerToken: NSObjectProtocol?
+
+    static func startObservingKeyboardLayout() {
+        guard observerToken == nil else { return }
+        let name = Notification.Name(kTISNotifySelectedKeyboardInputSourceChanged as String)
+        observerToken = DistributedNotificationCenter.default().addObserver(forName: name, object: nil, queue: .main) { _ in
+            cachedLayoutData = nil
+        }
+    }
+
+    private static func currentLayoutData() -> CFData? {
+        if let cachedLayoutData { return cachedLayoutData }
+        startObservingKeyboardLayout()
+        guard let source = TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue(),
+              let raw = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData) else {
+            return nil
+        }
+        let data = unsafeBitCast(raw, to: CFData.self)
+        cachedLayoutData = data
+        return data
     }
 
     private static let special: [Int: String] = [
@@ -460,12 +509,8 @@ enum ScreenKeyKeyLabels {
     static func label(for code: Int, flags: CGEventFlags) -> String {
         if let value = special[code] { return value }
         if let fn = functionKey(code) { return fn }
-        guard let source = TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue(),
-              let data = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData) else {
-            return "按键"
-        }
-        let layout = unsafeBitCast(data, to: CFData.self)
-        guard let bytes = CFDataGetBytePtr(layout) else {
+        guard let layout = currentLayoutData(),
+              let bytes = CFDataGetBytePtr(layout) else {
             return "按键"
         }
         let pointer = UnsafeRawPointer(bytes).assumingMemoryBound(to: UCKeyboardLayout.self)

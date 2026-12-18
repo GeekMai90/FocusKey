@@ -1,6 +1,6 @@
 /**
  * [INPUT]: 按键显示服务的组合键标签数组、修饰键状态与外观偏好
- * [OUTPUT]: 可拖动、非激活、内容自适应紧致尺寸的 Default/Minimal/Svelte 原生浮层
+ * [OUTPUT]: 可拖动、非激活、内容自适应紧致尺寸的原生液态玻璃（macOS 26 NSGlassEffectView / 旧版 NSVisualEffectView）浮层
  * [POS]: 独占所有屏幕文本生命周期，淡出结束即清空字符和按键标签，只持久化用户拖动后的浮层坐标
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
@@ -9,6 +9,7 @@ import AppKit
 final class ScreenKeyOverlay: NSObject, NSWindowDelegate {
     private let panel: ScreenKeyPanel
     private let display = ScreenKeyOverlayView(frame: .zero)
+    private var backdropView: NSView?
     private var fadeWork: DispatchWorkItem?
     private var svelteFadeWork: DispatchWorkItem?
     private var generation: UInt64 = 0
@@ -22,7 +23,6 @@ final class ScreenKeyOverlay: NSObject, NSWindowDelegate {
         panel = ScreenKeyPanel(contentRect: NSRect(x: 0, y: 0, width: 120, height: 52),
                                styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         super.init()
-        panel.contentView = display
         panel.delegate = self
         panel.isOpaque = false
         panel.backgroundColor = .clear
@@ -62,11 +62,7 @@ final class ScreenKeyOverlay: NSObject, NSWindowDelegate {
         display.displayAppearance = appearance
         applyStateAndResize()
         present()
-        if !isModifierOnly {
-            scheduleFade(appearance)
-        } else {
-            scheduleFade(appearance)
-        }
+        scheduleFade(appearance)
     }
 
     func keyUp(hasHeldKeys: Bool, modifiers: [String], appearance: ScreenKeyAppearance) {
@@ -117,12 +113,82 @@ final class ScreenKeyOverlay: NSObject, NSWindowDelegate {
     private func applyStateAndResize() {
         let state = ScreenKeyOverlayState(visualizer: appearance.visualizer, tokens: currentTokens, modifiers: currentModifiers)
         display.state = state
-        let targetSize = display.preferredSize(for: state, appearance: appearance)
+        let layout = display.preferredLayout(for: state, appearance: appearance)
+        let targetSize = layout.size
+        updateBackdrop(size: targetSize, cornerRadius: layout.cornerRadius)
         if panel.frame.size != targetSize {
             resizePreservingAnchor(to: targetSize)
         }
-        display.frame = NSRect(origin: .zero, size: targetSize)
         display.needsDisplay = true
+    }
+
+    // --- macOS 26 原生 NSGlassEffectView 液态玻璃底板，macOS 14/15 平滑回退 NSVisualEffectView ---
+    private func updateBackdrop(size: NSSize, cornerRadius: CGFloat) {
+        let wantsBackdrop = appearance.bezelEnabled || appearance.visualizer == .svelte
+        let rect = NSRect(origin: .zero, size: size)
+
+        guard wantsBackdrop else {
+            if panel.contentView !== display {
+                display.removeFromSuperview()
+                panel.contentView = display
+            }
+            backdropView = nil
+            display.frame = rect
+            panel.hasShadow = false
+            return
+        }
+
+        panel.hasShadow = true
+        let tint: NSColor = appearance.visualizer == .svelte
+            ? NSColor(calibratedWhite: 0.08, alpha: 0.55)
+            : adjustedGlassTint(appearance.bezelColor)
+
+        if #available(macOS 26.0, *) {
+            let glass: NSGlassEffectView
+            if let existing = backdropView as? NSGlassEffectView {
+                glass = existing
+            } else {
+                display.removeFromSuperview()
+                let created = NSGlassEffectView(frame: rect)
+                created.style = .regular
+                created.contentView = display
+                backdropView = created
+                panel.contentView = created
+                glass = created
+            }
+            glass.frame = rect
+            glass.cornerRadius = cornerRadius
+            glass.tintColor = tint
+            display.frame = rect
+        } else {
+            let effect: NSVisualEffectView
+            if let existing = backdropView as? NSVisualEffectView {
+                effect = existing
+            } else {
+                display.removeFromSuperview()
+                let created = NSVisualEffectView(frame: rect)
+                created.material = .hudWindow
+                created.blendingMode = .behindWindow
+                created.state = .active
+                created.wantsLayer = true
+                created.layer?.masksToBounds = true
+                created.addSubview(display)
+                backdropView = created
+                panel.contentView = created
+                effect = created
+            }
+            effect.frame = rect
+            effect.layer?.cornerRadius = cornerRadius
+            effect.layer?.backgroundColor = tint.withAlphaComponent(min(tint.alphaComponent, 0.55)).cgColor
+            display.frame = rect
+        }
+    }
+
+    private func adjustedGlassTint(_ color: NSColor) -> NSColor {
+        let rgb = color.usingColorSpace(.deviceRGB) ?? color
+        // 保留用户背景色倾向，同时克制不透明度以透出原生液态玻璃折射层次
+        let glassAlpha = min(rgb.alphaComponent, 0.62)
+        return NSColor(calibratedRed: rgb.redComponent, green: rgb.greenComponent, blue: rgb.blueComponent, alpha: glassAlpha)
     }
 
     private func resizePreservingAnchor(to targetSize: NSSize) {
@@ -130,7 +196,6 @@ final class ScreenKeyOverlay: NSObject, NSWindowDelegate {
         let screen = NSScreen.screens.first { $0.frame.intersects(oldFrame) } ?? NSScreen.main ?? NSScreen.screens.first
         let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1200, height: 800)
         var newOrigin = oldFrame.origin
-        // 靠右放置时右对齐扩展，居中时中心扩展，靠左时左对齐扩展
         let relativeX = (oldFrame.midX - visible.minX) / max(visible.width, 1)
         if relativeX > 0.65 {
             newOrigin.x = oldFrame.maxX - targetSize.width
@@ -216,6 +281,11 @@ private struct ScreenKeyOverlayState {
 }
 
 private final class ScreenKeyOverlayView: NSView {
+    struct LayoutSpec {
+        let size: NSSize
+        let cornerRadius: CGFloat
+    }
+
     var displayAppearance = ScreenKeyPreferences.appearance
     var state = ScreenKeyOverlayState(visualizer: .default, tokens: [], modifiers: [])
 
@@ -252,8 +322,8 @@ private final class ScreenKeyOverlayView: NSView {
             return max(minWidth, ceil(measured + fontSize * 0.68))
         }
         let chipsWidth = widths.reduce(0, +) + CGFloat(max(0, widths.count - 1)) * gap
-        let totalWidth = min(460, ceil(chipsWidth + padX * 2 + 2))
-        let totalHeight = ceil(chipHeight + padY * 2 + 2)
+        let totalWidth = min(460, ceil(chipsWidth + padX * 2))
+        let totalHeight = ceil(chipHeight + padY * 2)
         return KeycapMetrics(
             fontSize: fontSize,
             chipHeight: chipHeight,
@@ -267,10 +337,11 @@ private final class ScreenKeyOverlayView: NSView {
         )
     }
 
-    func preferredSize(for state: ScreenKeyOverlayState, appearance: ScreenKeyAppearance) -> NSSize {
+    func preferredLayout(for state: ScreenKeyOverlayState, appearance: ScreenKeyAppearance) -> LayoutSpec {
         switch state.visualizer {
         case .default:
-            return keycapMetrics(for: state.tokens, appearance: appearance).totalSize
+            let metrics = keycapMetrics(for: state.tokens, appearance: appearance)
+            return LayoutSpec(size: metrics.totalSize, cornerRadius: metrics.outerRadius)
         case .minimal:
             let text = joinedMinimalText(state.tokens)
             let fontSize = max(15, round(appearance.fontSize * 0.74))
@@ -278,11 +349,11 @@ private final class ScreenKeyOverlayView: NSView {
             let measured = (text.isEmpty ? "⌘" : text as NSString).size(withAttributes: attrs)
             let padX = max(14, round(fontSize * 0.68))
             let padY = max(8, round(fontSize * 0.38))
-            let width = max(64, min(380, ceil(measured.width + padX * 2 + 2)))
-            let height = ceil(max(measured.height, fontSize * 1.2) + padY * 2 + 2)
-            return NSSize(width: width, height: height)
+            let width = max(64, min(380, ceil(measured.width + padX * 2)))
+            let height = ceil(max(measured.height, fontSize * 1.2) + padY * 2)
+            return LayoutSpec(size: NSSize(width: width, height: height), cornerRadius: min(height / 2, 16))
         case .svelte:
-            return NSSize(width: 212, height: 86)
+            return LayoutSpec(size: NSSize(width: 212, height: 86), cornerRadius: 16)
         }
     }
 
@@ -294,25 +365,21 @@ private final class ScreenKeyOverlayView: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
-        let bounds = self.bounds.insetBy(dx: 1, dy: 1)
+        let bounds = self.bounds
 
         switch state.visualizer {
         case .default:
-            let metrics = keycapMetrics(for: state.tokens, appearance: displayAppearance)
-            drawBezel(in: bounds, radius: metrics.outerRadius, forceBezel: false)
             guard !state.tokens.isEmpty else { return }
+            let metrics = keycapMetrics(for: state.tokens, appearance: displayAppearance)
             drawKeycaps(state.tokens, metrics: metrics, in: bounds)
 
         case .minimal:
-            let radius = min(bounds.height / 2, 14)
-            drawBezel(in: bounds, radius: radius, forceBezel: false)
             let text = joinedMinimalText(state.tokens)
             guard !text.isEmpty else { return }
             let fontSize = max(15, round(displayAppearance.fontSize * 0.74))
             drawCenteredText(text, in: bounds.insetBy(dx: 12, dy: 6), size: fontSize, weight: .semibold)
 
         case .svelte:
-            drawBezel(in: bounds, radius: 14, forceBezel: true)
             let primary = state.tokens.filter { !["⌃", "⌥", "⇧", "⌘"].contains($0) }.joined(separator: " ")
             let topText = primary.isEmpty ? state.tokens.joined() : primary
             if !topText.isEmpty {
@@ -322,19 +389,6 @@ private final class ScreenKeyOverlayView: NSView {
             }
             drawSvelteModifiers(in: bounds)
         }
-    }
-
-    private func drawBezel(in rect: NSRect, radius: CGFloat, forceBezel: Bool) {
-        guard displayAppearance.bezelEnabled || forceBezel else { return }
-        let path = NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius)
-        let fill = forceBezel ? NSColor(calibratedWhite: 0.08, alpha: 0.90) : displayAppearance.bezelColor
-        fill.setFill()
-        path.fill()
-
-        let rim = NSColor(calibratedWhite: 1, alpha: 0.16)
-        rim.setStroke()
-        path.lineWidth = 0.75
-        path.stroke()
     }
 
     private func drawKeycaps(_ tokens: [String], metrics: KeycapMetrics, in bounds: NSRect) {
@@ -347,8 +401,8 @@ private final class ScreenKeyOverlayView: NSView {
         var x = round(bounds.midX - chipsWidth / 2)
         let y = round(bounds.midY - metrics.chipHeight / 2)
 
-        let chipFill = displayAppearance.textColor.withAlphaComponent(0.11)
-        let chipStroke = displayAppearance.textColor.withAlphaComponent(0.20)
+        let chipFill = displayAppearance.textColor.withAlphaComponent(0.13)
+        let chipStroke = displayAppearance.textColor.withAlphaComponent(0.24)
 
         for (token, width) in zip(tokens, metrics.widths) {
             let chipRect = NSRect(x: x, y: y, width: width, height: metrics.chipHeight)
@@ -399,9 +453,9 @@ private final class ScreenKeyOverlayView: NSView {
             let active = state.modifiers.contains(key)
             let rect = NSRect(x: x, y: y, width: width, height: height)
             let pill = NSBezierPath(roundedRect: rect, xRadius: 6, yRadius: 6)
-            (active ? NSColor(calibratedWhite: 1, alpha: 0.92) : NSColor(calibratedWhite: 1, alpha: 0.12)).setFill()
+            (active ? NSColor(calibratedWhite: 1, alpha: 0.92) : NSColor(calibratedWhite: 1, alpha: 0.14)).setFill()
             pill.fill()
-            let color: NSColor = active ? NSColor(calibratedWhite: 0.08, alpha: 1) : displayAppearance.textColor.withAlphaComponent(0.7)
+            let color: NSColor = active ? NSColor(calibratedWhite: 0.08, alpha: 1) : displayAppearance.textColor.withAlphaComponent(0.75)
             let attrs: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 14, weight: .semibold), .foregroundColor: color]
             let size = (key as NSString).size(withAttributes: attrs)
             (key as NSString).draw(at: NSPoint(x: round(rect.midX - size.width / 2), y: round(rect.midY - size.height / 2)), withAttributes: attrs)
