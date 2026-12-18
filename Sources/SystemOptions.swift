@@ -1,97 +1,16 @@
 /**
- * [INPUT]: 辅助功能信任状态、SMAppService 登录项、GitHub 版本更新与发布者信任状态、键盘偏好与菜单栏进程反馈
- * [OUTPUT]: 开机启动、辅助功能、受限官方链接的软件更新行与四项键盘增强开关，异常或降级时提供安全手动入口
- * [POS]: 系统控件随共享窗口宽度靠右排列，进入页面和窗口重新激活时回读授权与登录项
+ * [INPUT]: 辅助功能信任状态、Input Monitoring 状态、SMAppService 登录项、GitHub 版本更新与发布者信任状态、键盘偏好与菜单栏进程反馈
+ * [OUTPUT]: SystemOptionsStore 共享状态桥接与通用页（启动与权限）/按键映射页原生 Grouped Form 视图，异常或降级时提供安全手动入口
+ * [POS]: 单一事实来源读取并回写系统权限、开机启动、软件更新（由关于页展示）与按键映射偏好，不复制偏好状态
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
 import AppKit
+import Carbon
 import ServiceManagement
+import SwiftUI
 
-final class KeyboardOptions: TopDownView {
-    private let status = NSTextField(labelWithString: "")
-    private lazy var retry = NSButton(title: "刷新", target: self, action: #selector(retryRefresh))
-    private var switches = [KeyFeature: NSSwitch]()
-    private var initialized = false
-    private var hasError = false
-
-    deinit {
-        DistributedNotificationCenter.default().removeObserver(self)
-    }
-
-    func configure() {
-        let title = NSTextField(labelWithString: "键盘增强")
-        title.font = .systemFont(ofSize: 14, weight: .semibold)
-        title.frame = NSRect(x: 1, y: 0, width: 100, height: 22)
-        addSubview(title)
-        let entries: [(KeyFeature, String, String)] = [
-            (.hyper, "Caps Lock 作为 Hyper", "按住配合其他键发送 ⌃⌥⇧⌘，同时占用实体菜单键"),
-            (.escape, "轻按 Caps Lock 发送 Esc", "单独按下并在 1 秒内松开"),
-            (.meh, "右 Option 作为 Meh", "按住配合其他键发送 ⌃⌥⇧"),
-            (.navigation, "Vim 方向键", "Hyper + H J K L 对应 ← ↓ ↑ →，Hyper + 分号对应 ⌘→")
-        ]
-        let rowHeight: CGFloat = 52
-        let card = SettingsSurface(frame: NSRect(x: 0, y: 30, width: bounds.width, height: CGFloat(entries.count) * rowHeight))
-        for (index, entry) in entries.enumerated() {
-            let y = CGFloat(index) * rowHeight
-            if index > 0 { card.divider(y, inset: 16) }
-            _ = card.text(entry.1, NSRect(x: 16, y: y+6, width: 390, height: 20))
-            _ = card.text(entry.2, NSRect(x: 16, y: y+27, width: 410, height: 18), size: 11, secondary: true)
-            let control = NSSwitch()
-            control.controlSize = .small
-            control.sizeToFit()
-            control.setFrameOrigin(NSPoint(x: bounds.width-39-control.frame.width/2, y: y+26-control.frame.height/2))
-            control.setAccessibilityLabel(entry.1)
-            control.target = self
-            control.action = #selector(change(_:))
-            switches[entry.0] = control
-            card.addSubview(control)
-        }
-        card.styleCard()
-        addSubview(card)
-        status.frame = NSRect(x: 2, y: card.frame.maxY + 11, width: bounds.width-64, height: 20)
-        status.font = .systemFont(ofSize: 12)
-        status.textColor = .systemOrange
-        addSubview(status)
-        retry.isHidden = true
-        retry.controlSize = .small
-        retry.frame = NSRect(x: bounds.width-60, y: card.frame.maxY + 6, width: 60, height: 26)
-        addSubview(retry)
-        DistributedNotificationCenter.default().addObserver(self, selector: #selector(receive(_:)),
-            name: KeyFeature.status, object: nil)
-    }
-
-    @objc private func receive(_ note: Notification) {
-        let message = note.object as? String ?? ""
-        initialized = true
-        hasError = !message.isEmpty
-        status.stringValue = message
-        retry.isHidden = message.isEmpty
-    }
-
-    @objc private func change(_ sender: NSSwitch) {
-        guard let feature = switches.first(where: { $0.value === sender })?.key else { return }
-        UserDefaults.standard.set(sender.state == .on, forKey: "keyboard." + feature.rawValue)
-        refresh(notify: true)
-    }
-
-    @objc private func retryRefresh() {
-        refresh(notify: true)
-    }
-
-    func refresh(notify: Bool = false) {
-        for (feature, control) in switches {
-            control.isEnabled = feature != .escape || KeyFeature.hyper.enabled
-            control.state = control.isEnabled && feature.enabled ? .on : .off
-        }
-        if notify || !initialized || hasError {
-            DistributedNotificationCenter.default().postNotificationName(KeyFeature.changed, object: nil,
-                userInfo: nil, deliverImmediately: true)
-        }
-    }
-}
-
-final class SystemOptions: SettingsSurface {
-    private enum UpdateState {
+final class SystemOptionsStore: ObservableObject {
+    enum UpdateState {
         case idle
         case checking
         case upToDate
@@ -100,186 +19,224 @@ final class SystemOptions: SettingsSurface {
         case error(String)
     }
 
-    private let privacy = NSButton()
-    private let login = NSSwitch()
-    private let approval = NSButton()
-    private let updateButton = NSButton()
-    private var status: NSTextField!
-    private var updateStatus: NSTextField!
-    private var lastTrusted: Bool?
-    private var updateState: UpdateState = .idle
-    private var activeTask: Task<Void, Never>?
-    private var downloadTask: URLSessionDownloadTask?
+    @Published var loginEnabled = false
+    @Published var loginRequiresApproval = false
+    @Published var accessibilityTrusted = false
+    @Published var accessibilityRequested = false
+    @Published var inputPermission: ScreenKeyPermission = .unknown
+    @Published var secureInputEnabled = false
+    @Published var updateState: UpdateState = .idle
+    @Published var canCancelDownload = false
+
+    @Published var hyperEnabled = false
+    @Published var escapeEnabled = false
+    @Published var mehEnabled = false
+    @Published var navigationEnabled = false
+    @Published var keyboardError = ""
+
+    weak var hostWindow: NSWindow?
     var parentPID: pid_t = 0
     var requiresVerifiedParent: Bool = false
+
     private let requestKey = "requestedAccessibility"
-    private let loginY: CGFloat = 23
-    private let privacyY: CGFloat = 69
-    private let updateY: CGFloat = 115
+    private var lastTrusted: Bool?
+    private var keyboardInitialized = false
+    private var activeTask: Task<Void, Never>?
+    private var downloadTask: URLSessionDownloadTask?
+
+    init(parentPID: pid_t = 0, requiresVerifiedParent: Bool = false) {
+        self.parentPID = parentPID
+        self.requiresVerifiedParent = requiresVerifiedParent
+        if let cached = Updater.cachedRelease {
+            updateState = .available(cached)
+        }
+        let center = DistributedNotificationCenter.default()
+        center.addObserver(self, selector: #selector(syncCachedUpdate),
+            name: Updater.availableNotification, object: nil)
+        center.addObserver(self, selector: #selector(syncInputMonitoring),
+            name: ScreenKeyPreferences.changed, object: nil)
+        center.addObserver(self, selector: #selector(syncInputMonitoring),
+            name: ScreenKeyPreferences.statusChanged, object: nil)
+        center.addObserver(self, selector: #selector(receiveKeyboardStatus(_:)),
+            name: KeyFeature.status, object: nil)
+        refresh(notifyKeyboard: false)
+    }
 
     deinit {
         DistributedNotificationCenter.default().removeObserver(self)
         cancelUpdate()
     }
 
-    func configure() {
-        for (name, symbol, y) in [
-            ("开机启动", "power", loginY),
-            ("辅助功能", "accessibility", privacyY),
-            ("软件更新", "arrow.triangle.2.circlepath", updateY)
-        ] {
-            let image = NSImageView(frame: NSRect(x: 25, y: y - 9, width: 18, height: 18))
-            image.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
-            image.contentTintColor = .secondaryLabelColor
-            addSubview(image)
-            _ = text(name, NSRect(x: 62, y: y - 9, width: 100, height: 20))
-        }
-        divider(46, inset: 62)
-        divider(92, inset: 62)
-        status = text("", .zero, size: 12, secondary: true)
-        status.alignment = .right
-        updateStatus = text("", NSRect(x: 166, y: updateY - 9, width: bounds.width - 288, height: 19), size: 12, secondary: true)
-        updateStatus.alignment = .right
-        updateStatus.lineBreakMode = .byTruncatingTail
-        for button in [privacy, approval, updateButton] {
-            button.bezelStyle = .rounded
-            button.controlSize = .small
-            button.target = self
-            addSubview(button)
-        }
-        privacy.action = #selector(request)
-        approval.title = "前往系统设置允许"
-        approval.action = #selector(openLogin)
-        approval.frame = NSRect(x: bounds.width - 209, y: loginY - 14, width: 140, height: 28)
-        updateButton.action = #selector(updateAction)
-        updateButton.frame = NSRect(x: bounds.width - 118, y: updateY - 14, width: 102, height: 28)
-        login.controlSize = .small
-        login.sizeToFit()
-        login.setFrameOrigin(NSPoint(x: bounds.width - 39 - login.frame.width / 2, y: loginY - login.frame.height / 2))
-        login.setAccessibilityLabel("开机启动")
-        login.toolTip = "登录 Mac 后自动在菜单栏运行 FocusKey"
-        login.target = self
-        login.action = #selector(changeLogin)
-        addSubview(login)
-        if let cached = Updater.cachedRelease {
-            updateState = .available(cached)
-        }
-        renderUpdateState()
-        DistributedNotificationCenter.default().addObserver(self, selector: #selector(syncCachedUpdate),
-            name: Updater.availableNotification, object: nil)
-        styleCard()
-    }
-
     @discardableResult
-    func refresh() -> Bool {
+    func refresh(notifyKeyboard: Bool = false) -> Bool {
         let trusted = AXIsProcessTrusted()
         let changed = lastTrusted != nil && lastTrusted != trusted
         lastTrusted = trusted
-        let requested = UserDefaults.standard.bool(forKey: requestKey)
-        privacy.isHidden = trusted
-        privacy.title = requested ? "打开系统设置" : "请求权限"
-        privacy.frame = NSRect(x: bounds.width - 118, y: privacyY - 14, width: 102, height: 28)
-        status.frame = NSRect(x: 166, y: privacyY - 9, width: bounds.width - (trusted ? 188 : 288), height: 19)
-        status.textColor = trusted ? .systemGreen : .secondaryLabelColor
-        status.stringValue = trusted ? "已授权" : "未授权"
+        accessibilityTrusted = trusted
+        accessibilityRequested = UserDefaults.standard.bool(forKey: requestKey)
+
         let state = SMAppService.mainApp.status
-        login.state = state == .enabled ? .on : .off
-        approval.isHidden = state != .requiresApproval
+        loginEnabled = state == .enabled
+        loginRequiresApproval = state == .requiresApproval
+
+        syncInputMonitoring()
         syncCachedUpdate()
+        refreshKeyboard(notify: notifyKeyboard || changed)
         return changed
+    }
+
+    func refreshKeyboard(notify: Bool = false) {
+        hyperEnabled = KeyFeature.hyper.enabled
+        escapeEnabled = hyperEnabled && KeyFeature.escape.enabled
+        mehEnabled = KeyFeature.meh.enabled
+        navigationEnabled = KeyFeature.navigation.enabled
+
+        if notify || !keyboardInitialized || !keyboardError.isEmpty {
+            DistributedNotificationCenter.default().postNotificationName(KeyFeature.changed, object: nil,
+                userInfo: nil, deliverImmediately: true)
+        }
+    }
+
+    func setKeyFeature(_ feature: KeyFeature, enabled: Bool) {
+        UserDefaults.standard.set(enabled, forKey: "keyboard." + feature.rawValue)
+        refreshKeyboard(notify: true)
+    }
+
+    func retryKeyboardRefresh() {
+        refreshKeyboard(notify: true)
+    }
+
+    @objc private func receiveKeyboardStatus(_ note: Notification) {
+        let message = note.object as? String ?? ""
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.keyboardInitialized = true
+            self.keyboardError = message
+        }
+    }
+
+    @objc func syncInputMonitoring() {
+        let permission = ScreenKeyPermission.current
+        let secure = IsSecureEventInputEnabled()
+        if Thread.isMainThread {
+            inputPermission = permission
+            secureInputEnabled = secure
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                self?.inputPermission = permission
+                self?.secureInputEnabled = secure
+            }
+        }
+    }
+
+    // MARK: - Login & Permissions
+
+    func setLoginEnabled(_ enabled: Bool) {
+        defer { _ = refresh(notifyKeyboard: false) }
+        let service = SMAppService.mainApp
+        do {
+            if enabled {
+                if service.status == .requiresApproval {
+                    openLoginItems()
+                } else if service.status != .enabled {
+                    try service.register()
+                }
+            } else if service.status == .enabled {
+                try service.unregister()
+            }
+        } catch {
+            let alert = NSAlert(error: error)
+            alert.messageText = "无法更改开机启动设置"
+            if let window = hostWindow {
+                alert.beginSheetModal(for: window)
+            } else {
+                alert.runModal()
+            }
+        }
+    }
+
+    func openLoginItems() {
+        SMAppService.openSystemSettingsLoginItems()
+    }
+
+    func requestAccessibility() {
+        if !UserDefaults.standard.bool(forKey: requestKey) {
+            UserDefaults.standard.set(true, forKey: requestKey)
+            _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
+        } else if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+            NSWorkspace.shared.open(url)
+        }
+        _ = refresh(notifyKeyboard: false)
+    }
+
+    func requestInputMonitoring() {
+        if ScreenKeyPermission.current != .unknown {
+            ScreenKeyPermission.openSettings()
+        } else {
+            ScreenKeyPermission.request()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
+                guard let self else { return }
+                self.syncInputMonitoring()
+                if ScreenKeyPermission.current != .granted {
+                    ScreenKeyPermission.openSettings()
+                }
+            }
+        }
+    }
+
+    // MARK: - Software Updates
+
+    var updateStatusText: String {
+        switch updateState {
+        case .idle: return "当前 v\(AppVersion.current)"
+        case .checking: return "正在检查…"
+        case .upToDate: return "已是最新 v\(AppVersion.current)"
+        case let .available(release): return "发现新版本 v\(release.version)"
+        case let .installing(text): return text
+        case let .error(message): return message
+        }
+    }
+
+    var updateStatusColor: Color {
+        switch updateState {
+        case .available: return .accentColor
+        case .error: return .orange
+        default: return .secondary
+        }
+    }
+
+    var updateButtonTitle: String {
+        switch updateState {
+        case .idle, .upToDate: return "检查更新"
+        case .checking: return "检查中…"
+        case .available: return "查看更新"
+        case .installing: return canCancelDownload ? "取消" : "更新中…"
+        case .error: return "重试"
+        }
+    }
+
+    var updateButtonEnabled: Bool {
+        switch updateState {
+        case .checking: return false
+        case .installing: return canCancelDownload
+        default: return true
+        }
+    }
+
+    var isUpdateAvailable: Bool {
+        if case .available = updateState { return true }
+        return false
     }
 
     func cancelUpdate() {
         downloadTask?.cancel()
         downloadTask = nil
+        canCancelDownload = false
         activeTask?.cancel()
         activeTask = nil
     }
 
-    func checkForUpdates(presentIfAvailable: Bool = true) {
-        switch updateState {
-        case .checking, .installing: return
-        default: break
-        }
-        updateState = .checking
-        renderUpdateState()
-        activeTask?.cancel()
-        activeTask = Task { @MainActor [weak self] in
-            guard let self else { return }
-            do {
-                let outcome = try await Updater.checkForUpdates()
-                guard !Task.isCancelled else { return }
-                switch outcome {
-                case .upToDate:
-                    self.updateState = .upToDate
-                    self.renderUpdateState()
-                case let .available(release):
-                    self.updateState = .available(release)
-                    self.renderUpdateState()
-                    if presentIfAvailable {
-                        self.presentUpdateSheet(release)
-                    }
-                }
-            } catch {
-                guard !Task.isCancelled else { return }
-                self.updateState = .error(error.localizedDescription)
-                self.renderUpdateState()
-            }
-        }
-    }
-
-    @objc private func syncCachedUpdate() {
-        switch updateState {
-        case .checking, .installing: return
-        default: break
-        }
-        if let cached = Updater.cachedRelease {
-            updateState = .available(cached)
-        } else if case .available = updateState {
-            updateState = .idle
-        }
-        renderUpdateState()
-    }
-
-    private func renderUpdateState() {
-        updateStatus.toolTip = nil
-        switch updateState {
-        case .idle:
-            updateStatus.textColor = .secondaryLabelColor
-            updateStatus.stringValue = "当前 v\(AppVersion.current)"
-            updateButton.title = "检查更新"
-            updateButton.isEnabled = true
-        case .checking:
-            updateStatus.textColor = .secondaryLabelColor
-            updateStatus.stringValue = "正在检查…"
-            updateButton.title = "检查中…"
-            updateButton.isEnabled = false
-        case .upToDate:
-            updateStatus.textColor = .secondaryLabelColor
-            updateStatus.stringValue = "已是最新 v\(AppVersion.current)"
-            updateButton.title = "检查更新"
-            updateButton.isEnabled = true
-        case let .available(release):
-            updateStatus.textColor = .controlAccentColor
-            updateStatus.stringValue = "发现新版本 v\(release.version)"
-            updateButton.title = "查看更新"
-            updateButton.isEnabled = true
-        case let .installing(text):
-            updateStatus.textColor = .secondaryLabelColor
-            updateStatus.stringValue = text
-            updateStatus.toolTip = text
-            updateButton.title = downloadTask != nil ? "取消" : "更新中…"
-            updateButton.isEnabled = downloadTask != nil
-        case let .error(message):
-            updateStatus.textColor = .systemOrange
-            updateStatus.stringValue = message
-            updateStatus.toolTip = message
-            updateButton.title = "重试"
-            updateButton.isEnabled = true
-        }
-    }
-
-    @objc private func updateAction() {
+    func performUpdateAction() {
         switch updateState {
         case .installing:
             downloadTask?.cancel()
@@ -292,8 +249,56 @@ final class SystemOptions: SettingsSurface {
         }
     }
 
+    func checkForUpdates(presentIfAvailable: Bool = true) {
+        switch updateState {
+        case .checking, .installing: return
+        default: break
+        }
+        updateState = .checking
+        activeTask?.cancel()
+        activeTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let outcome = try await Updater.checkForUpdates()
+                guard !Task.isCancelled else { return }
+                switch outcome {
+                case .upToDate:
+                    self.updateState = .upToDate
+                case let .available(release):
+                    self.updateState = .available(release)
+                    if presentIfAvailable {
+                        self.presentUpdateSheet(release)
+                    }
+                }
+            } catch {
+                guard !Task.isCancelled else { return }
+                self.updateState = .error(error.localizedDescription)
+            }
+        }
+    }
+
+    @objc private func syncCachedUpdate() {
+        let apply = { [weak self] in
+            guard let self else { return }
+            switch self.updateState {
+            case .checking, .installing: return
+            default: break
+            }
+            if let cached = Updater.cachedRelease {
+                self.updateState = .available(cached)
+            } else if case .available = self.updateState {
+                self.updateState = .idle
+            }
+        }
+        if Thread.isMainThread {
+            apply()
+        } else {
+            DispatchQueue.main.async(execute: apply)
+        }
+    }
+
     private func presentUpdateSheet(_ release: UpdateRelease) {
-        guard let window else { return }
+        guard let window = hostWindow else { return }
         let alert = NSAlert()
         alert.messageText = "发现新版本 FocusKey v\(release.version)"
         var details = ["当前版本 v\(AppVersion.current)"]
@@ -322,7 +327,7 @@ final class SystemOptions: SettingsSurface {
             info += "\n当前运行环境不支持原地替换，下载并校验完成后请手动拖入「应用程序」。"
         case .autoInstallInPlace:
             if AXIsProcessTrusted() {
-                info += "\n更新后如自动聚焦或键盘增强未生效，请在系统设置中重新勾选辅助功能。"
+                info += "\n更新后如自动聚焦或按键映射未生效，请在系统设置中重新勾选辅助功能。"
             }
         }
         alert.informativeText = info
@@ -380,13 +385,11 @@ final class SystemOptions: SettingsSurface {
         let safeURL = Updater.safeReleasePageURL(url)
         if !NSWorkspace.shared.open(safeURL) {
             updateState = .error("无法打开浏览器，请手动访问 \(safeURL.absoluteString)")
-            renderUpdateState()
         }
     }
 
     private func startInstall(_ release: UpdateRelease) {
         updateState = .installing("正在准备下载…")
-        renderUpdateState()
         activeTask?.cancel()
         activeTask = Task { @MainActor [weak self] in
             guard let self else { return }
@@ -397,23 +400,20 @@ final class SystemOptions: SettingsSurface {
                     parentPID: self.parentPID,
                     requiresVerifiedParent: self.requiresVerifiedParent,
                     onStatus: { [weak self] text in
-                        guard let self else { return }
-                        self.updateState = .installing(text)
-                        self.renderUpdateState()
+                        self?.updateState = .installing(text)
                     },
                     onTask: { [weak self] task in
-                        guard let self else { return }
-                        self.downloadTask = task
-                        self.renderUpdateState()
+                        self?.downloadTask = task
+                        self?.canCancelDownload = task != nil
                     },
                     onHelperExitedEarly: { [weak self] status, detail in
                         guard let self else { return }
                         helperExitedEarly = true
                         let message = detail ?? "更新替换进程异常退出（状态码 \(status)），原版本未受影响"
                         self.downloadTask = nil
+                        self.canCancelDownload = false
                         self.updateState = .error(message)
-                        self.renderUpdateState()
-                        if let window = self.window {
+                        if let window = self.hostWindow {
                             let alert = NSAlert()
                             alert.alertStyle = .warning
                             alert.messageText = "自动更新未完成"
@@ -429,16 +429,15 @@ final class SystemOptions: SettingsSurface {
                     }
                 )
                 self.downloadTask = nil
+                self.canCancelDownload = false
                 switch outcome {
                 case .restarting:
                     if !helperExitedEarly {
                         self.updateState = .installing("正在重启以完成更新…")
-                        self.renderUpdateState()
                     }
                 case let .savedDMG(url, opened):
                     self.updateState = .available(release)
-                    self.renderUpdateState()
-                    if let window = self.window {
+                    if let window = self.hostWindow {
                         let alert = NSAlert()
                         if opened {
                             alert.messageText = "请手动拖入「应用程序」完成更新"
@@ -458,8 +457,7 @@ final class SystemOptions: SettingsSurface {
                     }
                 case let .savedVerifiedApp(appURL):
                     self.updateState = .available(release)
-                    self.renderUpdateState()
-                    if let window = self.window {
+                    if let window = self.hostWindow {
                         let alert = NSAlert()
                         alert.messageText = "已验证新版本应用，请手动拖入「应用程序」"
                         alert.informativeText = "已验证并安全保存 FocusKey.app 至：\n\(appURL.path)\n请将其拖入「应用程序」完成替换。"
@@ -473,13 +471,13 @@ final class SystemOptions: SettingsSurface {
                 }
             } catch UpdateError.cancelled {
                 self.downloadTask = nil
+                self.canCancelDownload = false
                 self.updateState = .available(release)
-                self.renderUpdateState()
             } catch let updateError as UpdateError where updateError.shouldOfferManualDownload {
                 self.downloadTask = nil
+                self.canCancelDownload = false
                 self.updateState = .error(updateError.localizedDescription)
-                self.renderUpdateState()
-                if let window = self.window {
+                if let window = self.hostWindow {
                     let alert = NSAlert()
                     alert.alertStyle = .warning
                     alert.messageText = "无法自动安装更新"
@@ -493,38 +491,185 @@ final class SystemOptions: SettingsSurface {
                 }
             } catch {
                 self.downloadTask = nil
+                self.canCancelDownload = false
                 self.updateState = .error(error.localizedDescription)
-                self.renderUpdateState()
             }
         }
     }
+}
 
-    @objc private func request() {
-        if !UserDefaults.standard.bool(forKey:requestKey) {
-            UserDefaults.standard.set(true,forKey:requestKey)
-            _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt":true] as CFDictionary)
-        } else if let url = URL(string:"x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
-            NSWorkspace.shared.open(url)
-        }
-        refresh()
+// MARK: - 通用设置页（原生 Grouped Form）
+
+struct GeneralSettingsPage: View {
+    @ObservedObject var store: SystemOptionsStore
+
+    private var loginBinding: Binding<Bool> {
+        Binding(
+            get: { store.loginEnabled },
+            set: { store.setLoginEnabled($0) }
+        )
     }
 
-    @objc private func openLogin() { SMAppService.openSystemSettingsLoginItems() }
-
-    @objc private func changeLogin() {
-        defer { refresh() }
-        let service = SMAppService.mainApp
-        do {
-            if login.state == .on {
-                if service.status == .requiresApproval { openLogin() }
-                else if service.status != .enabled { try service.register() }
-            } else if service.status == .enabled {
-                try service.unregister()
-            }
-        } catch {
-            let alert = NSAlert(error:error)
-            alert.messageText = "无法更改开机启动设置"
-            if let window { alert.beginSheetModal(for:window) }
+    private var inputStatusLabel: (text: String, color: Color) {
+        if store.secureInputEnabled {
+            return ("安全输入暂停", .orange)
         }
+        switch store.inputPermission {
+        case .granted: return ("已授权", .green)
+        case .denied: return ("未授权", .orange)
+        case .unknown: return ("尚未决定", .secondary)
+        }
+    }
+
+    var body: some View {
+        Form {
+            Section {
+                HStack(spacing: 12) {
+                    SettingsRowLabel(
+                        title: "开机启动",
+                        subtitle: "登录 Mac 后自动在菜单栏运行 FocusKey",
+                        icon: "power"
+                    )
+                    Spacer(minLength: 12)
+                    if store.loginRequiresApproval {
+                        Button("前往系统设置允许") {
+                            store.openLoginItems()
+                        }
+                        .controlSize(.small)
+                    }
+                    Toggle("", isOn: loginBinding)
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .accessibilityLabel("开机启动")
+                }
+            } header: {
+                Text("启动")
+            }
+
+            Section {
+                HStack(spacing: 12) {
+                    SettingsRowLabel(
+                        title: "辅助功能",
+                        subtitle: "用于自动聚焦输入框与按键映射",
+                        icon: "accessibility"
+                    )
+                    Spacer(minLength: 12)
+                    StatusBadgeView(
+                        text: store.accessibilityTrusted ? "已授权" : "未授权",
+                        color: store.accessibilityTrusted ? .green : .secondary
+                    )
+                    if !store.accessibilityTrusted {
+                        Button(store.accessibilityRequested ? "打开系统设置" : "请求权限") {
+                            store.requestAccessibility()
+                        }
+                        .controlSize(.small)
+                    }
+                }
+
+                HStack(spacing: 12) {
+                    SettingsRowLabel(
+                        title: "输入监控",
+                        subtitle: "仅开启「按键显示」时用于屏幕浮层，不记录输入",
+                        icon: "hand.raised"
+                    )
+                    Spacer(minLength: 12)
+                    let badge = inputStatusLabel
+                    StatusBadgeView(text: badge.text, color: badge.color)
+                        .help(store.secureInputEnabled ? "当前处于 macOS 安全输入状态，已暂停按键监听并清空浮层" : "")
+                    if store.inputPermission != .granted {
+                        Button(store.inputPermission == .unknown ? "请求权限" : "打开系统设置") {
+                            store.requestInputMonitoring()
+                        }
+                        .controlSize(.small)
+                    }
+                }
+            } header: {
+                Text("系统权限")
+            } footer: {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("• 辅助功能：用于聊天应用输入框聚焦与按键映射。")
+                    Text("• 输入监控：默认关闭；开启「按键显示」后仅内存短暂显示，绝不记录输入。")
+                    Text("• 状态同步：在系统设置中更改权限后，返回本窗口即可自动刷新。")
+                }
+            }
+        }
+        .formStyle(.grouped)
+        .scrollContentBackground(.hidden)
+    }
+}
+
+// MARK: - 按键映射页（原生 Grouped Form）
+
+struct KeyboardSettingsPage: View {
+    @ObservedObject var store: SystemOptionsStore
+
+    private func binding(for feature: KeyFeature, get: @escaping () -> Bool) -> Binding<Bool> {
+        Binding(
+            get: get,
+            set: { store.setKeyFeature(feature, enabled: $0) }
+        )
+    }
+
+    var body: some View {
+        Form {
+            Section {
+                Toggle(isOn: binding(for: .hyper, get: { store.hyperEnabled })) {
+                    SettingsRowLabel(
+                        title: "Caps Lock 作为 Hyper",
+                        subtitle: "按住配合其他键发送 ⌃⌥⇧⌘，同时占用实体菜单键"
+                    )
+                }
+                .toggleStyle(.switch)
+
+                Toggle(isOn: binding(for: .escape, get: { store.escapeEnabled })) {
+                    SettingsRowLabel(
+                        title: "轻按 Caps Lock 发送 Esc",
+                        subtitle: "单独按下并在 1 秒内松开"
+                    )
+                }
+                .toggleStyle(.switch)
+                .disabled(!store.hyperEnabled)
+
+                Toggle(isOn: binding(for: .meh, get: { store.mehEnabled })) {
+                    SettingsRowLabel(
+                        title: "右 Option 作为 Meh",
+                        subtitle: "按住配合其他键发送 ⌃⌥⇧"
+                    )
+                }
+                .toggleStyle(.switch)
+
+                Toggle(isOn: binding(for: .navigation, get: { store.navigationEnabled })) {
+                    SettingsRowLabel(
+                        title: "Vim 方向键",
+                        subtitle: "Hyper + H J K L 对应 ← ↓ ↑ →，Hyper + 分号对应 ⌘→"
+                    )
+                }
+                .toggleStyle(.switch)
+            } header: {
+                Text("按键映射与导航")
+            }
+
+            if !store.keyboardError.isEmpty {
+                Section {
+                    HStack(spacing: 10) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                            .accessibilityHidden(true)
+                        Text(store.keyboardError)
+                            .font(.callout)
+                            .foregroundStyle(.orange)
+                        Spacer(minLength: 12)
+                        Button("刷新") {
+                            store.retryKeyboardRefresh()
+                        }
+                        .controlSize(.small)
+                    }
+                } header: {
+                    Text("运行状态")
+                }
+            }
+        }
+        .formStyle(.grouped)
+        .scrollContentBackground(.hidden)
     }
 }

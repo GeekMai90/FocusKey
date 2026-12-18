@@ -7,7 +7,7 @@
 1. **`verify`（无密钥、只读权限 `contents: read`）**
    - 触发条件：向 `main` 提交 PR、手动 `workflow_dispatch` 演练，以及推送稳定标签 `vX.Y.Z`。
    - 校验 `Info.plist` 的 `CFBundleIdentifier` 与严格 `X.Y.Z` 版本号（标签触发时强制要求标签与 `CFBundleShortVersionString` 一致）。
-   - 在标准 `macos-15` runner 上执行 `bash Tests/run_tests.sh`（全部更新器回归测试、真实 `--update-helper` 零副作用边界验证、原生与通用隔离构建）。
+   - 在官方 `macos-26-intel` runner 上先诊断并断言 macOS 26+ SDK 与 `LSMinimumSystemVersion >= 26.0`，再执行 `bash Tests/run_tests.sh`（全部更新器回归测试、真实 `--update-helper` 零副作用边界验证、原生与通用隔离构建）。
    - 运行 `python3 Tools/verify-release-assets.py --self-test`，在无密钥环境下验证草稿附件校验脚本（覆盖三附件完整且摘要一致通过、缺件失败、摘要不符失败、缺失 `digest` 拦截与回读验算）。
    - 在所有触发事件（含 PR、手动 `workflow_dispatch` 与稳定标签）下均执行无生产密钥端到端演练：
      - 临时签名干跑：调用 `Tools/package-release.sh`（`SIGN_ID=-`）构建通用 DMG，并调用 `Tools/sign-release-manifest.sh dry-run` 生成一次性内存临时 Ed25519 密钥对验证通用清单（`appCDHash == nil`）双架构生产验签全链及四类篡改拒绝。

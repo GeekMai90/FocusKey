@@ -1,5 +1,5 @@
 /**
- * [INPUT]: 四项可选键盘增强、系统 HID 映射和键盘事件
+ * [INPUT]: 四项可选按键映射、系统 HID 映射和键盘事件
  * [OUTPUT]: 默认屏蔽三组诊断快捷键，按需处理 Hyper、Meh、单击 Esc 和导航
  * [POS]: 菜单栏进程在主线程即时清理停用的按键状态，串行队列按请求顺序安装或撤回映射，不读取字符或保存按键历史
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
@@ -137,7 +137,7 @@ final class KeyboardEngine: NSObject {
         guard AXIsProcessTrusted(), install(mask: Self.eventMask(for: next)) else {
             teardownTap()
             capsQueue.async { CapsMapping.restore() }
-            report("键盘增强未运行，请检查辅助功能授权后重试")
+            report("按键映射未运行，请检查辅助功能授权后重试")
             return false
         }
         if !next.contains(.hyper) { capsDown = nil; alone = false }

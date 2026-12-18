@@ -10,12 +10,12 @@ mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp FocusKey.icns "$app/Contents/Resources/"
 cp Info.plist "$app/Contents/"
 if [[ "${UNIVERSAL:-0}" == "1" ]]; then
-    xcrun swiftc -swift-version 5 -target "arm64-apple-macosx14.0" -O -Xlinker -dead_strip -parse-as-library Sources/*.swift -o "$app/Contents/MacOS/FocusKey.arm64"
-    xcrun swiftc -swift-version 5 -target "x86_64-apple-macosx14.0" -O -Xlinker -dead_strip -parse-as-library Sources/*.swift -o "$app/Contents/MacOS/FocusKey.x86_64"
+    xcrun swiftc -swift-version 5 -target "arm64-apple-macosx26.0" -O -Xlinker -dead_strip -parse-as-library Sources/*.swift -o "$app/Contents/MacOS/FocusKey.arm64"
+    xcrun swiftc -swift-version 5 -target "x86_64-apple-macosx26.0" -O -Xlinker -dead_strip -parse-as-library Sources/*.swift -o "$app/Contents/MacOS/FocusKey.x86_64"
     lipo -create "$app/Contents/MacOS/FocusKey.arm64" "$app/Contents/MacOS/FocusKey.x86_64" -output "$app/Contents/MacOS/FocusKey"
     rm -f "$app/Contents/MacOS/FocusKey.arm64" "$app/Contents/MacOS/FocusKey.x86_64"
 else
-    xcrun swiftc -swift-version 5 -target "$(uname -m)-apple-macosx14.0" -O -Xlinker -dead_strip -parse-as-library Sources/*.swift -o "$app/Contents/MacOS/FocusKey"
+    xcrun swiftc -swift-version 5 -target "$(uname -m)-apple-macosx26.0" -O -Xlinker -dead_strip -parse-as-library Sources/*.swift -o "$app/Contents/MacOS/FocusKey"
 fi
 strip -x "$app/Contents/MacOS/FocusKey"
 if [[ -z "${SIGN_ID:-}" && -s build/sign-id ]]; then

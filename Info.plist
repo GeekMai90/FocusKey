@@ -6,9 +6,10 @@
 <key>CFBundleIconFile</key><string>FocusKey.icns</string>
 <key>CFBundleName</key><string>FocusKey</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>0.8.1</string>
-<key>CFBundleVersion</key><string>12</string>
-<key>LSMinimumSystemVersion</key><string>14.0</string>
+<key>CFBundleShortVersionString</key><string>1.0.0</string>
+<key>CFBundleVersion</key><string>13</string>
+<key>LSMinimumSystemVersion</key><string>26.0</string>
+<key>NSInputMonitoringUsageDescription</key><string>仅在你主动开启屏幕键显示并授权后，用于在浮层短暂显示按键；FocusKey 不会保存、记录或上传键入内容。</string>
 <key>LSUIElement</key><true/>
 <key>NSHighResolutionCapable</key><true/>
 </dict></plist>
