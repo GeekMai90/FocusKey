@@ -47,11 +47,16 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 if page == nil { handle.readabilityHandler = nil }
                 DispatchQueue.main.async {
                     guard let page else { NSApp.terminate(nil); return }
-                    self?.presentWindow(settings: page >= 2, checkUpdates: page == 3)
+                    self?.presentWindow(settings: page == 2 || page == 3, checkUpdates: page == 3, about: page == 4)
                 }
             }
             let check = CommandLine.arguments.contains("--check-updates")
-            presentWindow(settings: check || CommandLine.arguments.contains("--system-options"), checkUpdates: check)
+            let about = CommandLine.arguments.contains("--about")
+            presentWindow(
+                settings: check || CommandLine.arguments.contains("--system-options"),
+                checkUpdates: check,
+                about: about
+            )
             return
         }
         keyboard = KeyboardEngine()
@@ -86,7 +91,9 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 self?.presentSwapFailureAlert(swapFailure)
             }
         }
-        if CommandLine.arguments.contains("--system-options") {
+        if CommandLine.arguments.contains("--about") {
+            openAbout()
+        } else if CommandLine.arguments.contains("--system-options") {
             openSettings()
         } else if !UserDefaults.standard.bool(forKey: "introducedFocusMark") {
             show()
@@ -187,8 +194,8 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         window.titlebarAppearsTransparent = true
         window.titlebarSeparatorStyle = .none
         window.toolbarStyle = .unified
-        window.minSize = NSSize(width: 720, height: 520)
-        window.setContentSize(NSSize(width: 790, height: 590))
+        window.minSize = NSSize(width: 740, height: 520)
+        window.setContentSize(NSSize(width: 830, height: 600))
         controller.attachWindow(window)
         window.delegate = self
         window.isReleasedWhenClosed = false
@@ -206,12 +213,13 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     // --- 设置窗口只在用户打开期间占用图形资源 ---
     @objc func show() { openWindow(settings: false) }
     @objc private func openSettings() { openWindow(settings: true) }
+    @objc private func openAbout() { openWindow(settings: false, about: true) }
     @objc private func checkUpdates() { openWindow(settings: true, checkUpdates: true) }
 
-    private func openWindow(settings: Bool, checkUpdates: Bool = false) {
-        if settingsOnly { presentWindow(settings: settings, checkUpdates: checkUpdates); return }
+    private func openWindow(settings: Bool, checkUpdates: Bool = false, about: Bool = false) {
+        if settingsOnly { presentWindow(settings: settings, checkUpdates: checkUpdates, about: about); return }
         if let panel {
-            let code: UInt8 = checkUpdates ? 3 : (settings ? 2 : 1)
+            let code: UInt8 = about ? 4 : (checkUpdates ? 3 : (settings ? 2 : 1))
             if panel.isRunning { try? control?.write(contentsOf: Data([code])) }
             return
         }
@@ -219,8 +227,12 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let child = Process()
         child.executableURL = executable
         child.arguments = ["--settings-window", "--parent-pid", String(ProcessInfo.processInfo.processIdentifier)]
-        if settings || checkUpdates { child.arguments?.append("--system-options") }
-        if checkUpdates { child.arguments?.append("--check-updates") }
+        if about {
+            child.arguments?.append("--about")
+        } else {
+            if settings || checkUpdates { child.arguments?.append("--system-options") }
+            if checkUpdates { child.arguments?.append("--check-updates") }
+        }
         let pipe = Pipe()
         child.standardInput = pipe
         child.terminationHandler = { [weak self] _ in
@@ -246,12 +258,14 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         keyboard?.reload(forceMapping: false)
     }
 
-    private func presentWindow(settings: Bool, checkUpdates: Bool = false) {
+    private func presentWindow(settings: Bool, checkUpdates: Bool = false, about: Bool = false) {
         let window = self.window ?? makeWindow()
         self.window = window
         NSApp.activate(ignoringOtherApps: true)
         if let controller = window.contentViewController as? SettingsController {
-            if checkUpdates {
+            if about {
+                controller.showAbout()
+            } else if checkUpdates {
                 controller.showUpdateCheck()
             } else if settings {
                 controller.showSettings()

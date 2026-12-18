@@ -1,7 +1,7 @@
 /**
- * [INPUT]: AppEntry 的热键、NSWorkspace 图标、SettingsShell、SystemOptionsStore、ScreenKeySettingsStore，依赖 NSOpenPanel 选择应用
- * [OUTPUT]: 基于 NSHostingController + SwiftUI NavigationSplitView 的 macOS 26 Tahoe 液态玻璃四分区设置窗口（通用、快捷启动、键盘增强、按键显示）
- * [POS]: 保持与 FocusKey 菜单栏/子进程 IPC 兼容，以原生浮动液态玻璃侧边栏、浮动工具栏与 Grouped Form 呈现全部既有功能，不复制偏好状态
+ * [INPUT]: AppEntry 的热键、NSWorkspace 图标、SettingsShell、SystemOptionsStore、ScreenKeySettingsStore 与 AboutSettingsView，依赖 NSOpenPanel 选择应用
+ * [OUTPUT]: 基于 NSHostingController + SwiftUI NavigationSplitView 的 macOS 26 Tahoe 液态玻璃五分区设置窗口（通用、快捷启动、键盘增强、按键显示、关于）
+ * [POS]: 保持与 FocusKey 菜单栏/子进程 IPC 兼容，以原生加宽浮动液态玻璃侧边栏、上下文浮动工具栏与 Grouped Form 呈现全部既有功能，不复制偏好状态
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
 import AppKit
@@ -241,9 +241,13 @@ final class SettingsController: NSHostingController<SettingsRootView> {
     @objc func showLauncher() {
         store.select(.launcher)
     }
+
+    @objc func showAbout() {
+        store.select(.about)
+    }
 }
 
-// MARK: - 主导航视图（macOS 26 Tahoe Floating Inset Sidebar + Floating Toolbar + Grouped Form）
+// MARK: - 主导航视图（macOS 26 Tahoe Floating Inset Sidebar + 上下文 Floating Toolbar + Grouped Form）
 
 struct SettingsRootView: View {
     @ObservedObject var store: SettingsAppStore
@@ -267,10 +271,6 @@ struct SettingsRootView: View {
     var body: some View {
         NavigationSplitView(columnVisibility: .constant(.all)) {
             List(selection: selectionBinding) {
-                SidebarAppIdentityRow()
-                    .listRowSeparator(.hidden)
-                    .padding(.bottom, 6)
-
                 ForEach(filteredSections) { section in
                     HStack(spacing: 9) {
                         SettingsSidebarIcon(symbolName: section.symbolName, tint: section.badgeColor)
@@ -283,9 +283,9 @@ struct SettingsRootView: View {
                 }
             }
             .listStyle(.sidebar)
-            .navigationSplitViewColumnWidth(min: 216, ideal: 224, max: 256)
             .searchable(text: $searchText, placement: .sidebar, prompt: "搜索")
             .toolbar(removing: .sidebarToggle)
+            .navigationSplitViewColumnWidth(min: 216, ideal: 244, max: 280)
             .onChange(of: searchText) { _, _ in
                 if let first = filteredSections.first, !filteredSections.contains(store.selection) {
                     store.select(first)
@@ -296,8 +296,16 @@ struct SettingsRootView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .navigationTitle(store.selection.title)
                 .toolbar {
-                    ToolbarItemGroup(placement: .primaryAction) {
-                        toolbarActions
+                    if store.selection == .launcher {
+                        ToolbarItemGroup(placement: .primaryAction) {
+                            Button {
+                                store.addApplication()
+                            } label: {
+                                Label("添加应用", systemImage: "plus")
+                                    .labelStyle(.titleAndIcon)
+                            }
+                            .help("添加应用到快捷启动器")
+                        }
                     }
                 }
         }
@@ -315,81 +323,9 @@ struct SettingsRootView: View {
             KeyboardSettingsPage(store: store.system)
         case .screenKey:
             ScreenKeySettingsFormView(store: store.screenKey)
+        case .about:
+            AboutSettingsView(system: store.system)
         }
-    }
-
-    @ViewBuilder
-    private var toolbarActions: some View {
-        switch store.selection {
-        case .launcher:
-            Button {
-                store.addApplication()
-            } label: {
-                Label("添加应用", systemImage: "plus")
-                    .labelStyle(.titleAndIcon)
-            }
-            .help("添加应用到快捷启动器")
-
-        case .general:
-            if store.system.isUpdateAvailable {
-                Button {
-                    store.system.performUpdateAction()
-                } label: {
-                    Label("查看更新", systemImage: "arrow.down.circle")
-                        .labelStyle(.titleAndIcon)
-                }
-                .help("查看可用的新版本")
-            }
-            Button {
-                store.refresh()
-            } label: {
-                Label("刷新状态", systemImage: "arrow.clockwise")
-            }
-            .help("刷新权限、登录项与更新状态")
-
-        case .keyboard:
-            Button {
-                store.system.retryKeyboardRefresh()
-            } label: {
-                Label("刷新状态", systemImage: "arrow.clockwise")
-            }
-            .help("向菜单栏进程重新同步键盘增强状态")
-
-        case .screenKey:
-            Button {
-                store.screenKey.refresh()
-            } label: {
-                Label("刷新权限", systemImage: "arrow.clockwise")
-            }
-            .help("刷新输入监控授权与偏好状态")
-        }
-    }
-}
-
-private struct SidebarAppIdentityRow: View {
-    var body: some View {
-        HStack(spacing: 10) {
-            Image(nsImage: NSApp.applicationIconImage)
-                .resizable()
-                .interpolation(.high)
-                .frame(width: 32, height: 32)
-                .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 1) {
-                Text(verbatim: "FocusKey")
-                    .font(.headline)
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
-                Text(verbatim: "版本 \(AppVersion.current)")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
-            }
-            Spacer(minLength: 0)
-        }
-        .padding(.vertical, 2)
-        .accessibilityElement(children: .combine)
     }
 }
 

@@ -1,6 +1,6 @@
 /**
  * [INPUT]: SwiftUI/AppKit 原生组件、macOS 26 Liquid Glass API、SettingsSection 定义与辅助功能外观设置
- * [OUTPUT]: 四分区枚举（含彩色连续圆角图标与搜索关键词）、原生玻璃按钮/容器兼容封装与分组设置行辅助视图
+ * [OUTPUT]: 五分区枚举（含彩色连续圆角图标与搜索关键词）、原生玻璃按钮/容器兼容封装与分组设置行辅助视图
  * [POS]: 统一 FocusKey 设置窗口的 macOS 26 Tahoe 视觉规范，并在 macOS 14/15 自动降级为原生系统控件外观
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
@@ -12,6 +12,7 @@ enum SettingsSection: String, CaseIterable, Identifiable, Hashable {
     case launcher
     case keyboard
     case screenKey
+    case about
 
     var id: String { rawValue }
 
@@ -21,6 +22,7 @@ enum SettingsSection: String, CaseIterable, Identifiable, Hashable {
         case .launcher: return "快捷启动"
         case .keyboard: return "键盘增强"
         case .screenKey: return "按键显示"
+        case .about: return "关于"
         }
     }
 
@@ -30,6 +32,7 @@ enum SettingsSection: String, CaseIterable, Identifiable, Hashable {
         case .launcher: return "为常用应用绑定全局快捷键，部分聊天应用支持自动聚焦输入框"
         case .keyboard: return "配置 Caps Lock、右 Option 修饰键与 Vim 方向导航"
         case .screenKey: return "在屏幕浮层短暂显示按下的组合键与点击，纯内存运行不记录输入"
+        case .about: return "版本信息、项目说明与软件更新"
         }
     }
 
@@ -39,6 +42,7 @@ enum SettingsSection: String, CaseIterable, Identifiable, Hashable {
         case .launcher: return "square.grid.2x2.fill"
         case .keyboard: return "keyboard.fill"
         case .screenKey: return "command"
+        case .about: return "info.circle.fill"
         }
     }
 
@@ -48,6 +52,7 @@ enum SettingsSection: String, CaseIterable, Identifiable, Hashable {
         case .launcher: return Color(.systemBlue)
         case .keyboard: return Color(.systemIndigo)
         case .screenKey: return Color(.systemTeal)
+        case .about: return Color(.systemGray)
         }
     }
 
@@ -61,6 +66,8 @@ enum SettingsSection: String, CaseIterable, Identifiable, Hashable {
             return ["键盘增强", "Caps Lock", "Hyper", "Meh", "Esc", "Option", "Vim", "方向键", "修饰键", "keyboard", "navigation"]
         case .screenKey:
             return ["按键显示", "屏幕", "浮层", "输入监控", "鼠标点击", "字体", "颜色", "停留", "淡出", "样式", "Default", "Minimal", "Svelte", "screen", "overlay"]
+        case .about:
+            return ["关于", "版本", "构建", "更新", "开源", "协议", "GitHub", "MIT", "FocusKey", "about", "version", "license", "release"]
         }
     }
 
