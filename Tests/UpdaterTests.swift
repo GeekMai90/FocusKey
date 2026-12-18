@@ -164,7 +164,8 @@ private func makeDMG(containing appURL: URL, at dmgURL: URL, appNameInDMG: Strin
     guard runCmd("/usr/bin/ditto", [appURL.path, staging.appendingPathComponent(destName).path]) == 0 else {
         throw NSError(domain: "TestBuild", code: 10)
     }
-    guard runCmd("/usr/bin/hdiutil", ["create", "-volname", "FocusKeyTest", "-srcfolder", staging.path, "-ov", "-format", "UDZO", dmgURL.path]) == 0 else {
+    let volName = "FocusKeyTest-\(UUID().uuidString.prefix(8))"
+    guard runCmd("/usr/bin/hdiutil", ["create", "-volname", volName, "-srcfolder", staging.path, "-ov", "-format", "UDZO", dmgURL.path]) == 0 else {
         throw NSError(domain: "TestBuild", code: 11)
     }
 }
@@ -720,6 +721,24 @@ struct UpdaterTestRunner {
             } else {
                 expect(false, "Expected .savedDMG for Ed25519-attested DMG fallback")
             }
+
+            // 纯 Ed25519 通用包兼容验证：通用包清单 appCDHash == nil，必须在 arm64 与 x86_64 两侧均可被更新器接受，且仍通过 DMG SHA-256 + 挂载切片 CDHash 绑定校验！
+            expect(validManifest.appCDHash == nil, "Universal manifest omits single-arch appCDHash")
+            for hostArch in HostArchitecture.allCases {
+                try Updater.verifyStagedApp(
+                    at: adHocNew, expectedVersion: AppVersion("0.8.0")!, currentVersion: AppVersion("0.7.0")!,
+                    expectedBundleID: "com.geekmai.focuskey", trustAnchor: edAnchor,
+                    hostArch: hostArch, currentOSVersion: AppVersion("14.5")!, manifest: validManifest
+                )
+            }
+            expect(true, "Universal manifest with appCDHash == nil verifies on both arm64 and x86_64")
+            // 篡改通用清单（注入伪造 appCDHash）必须因签名不匹配被拒绝
+            let injectedCDManifest = SignedReleaseManifest(
+                version: validManifest.version, assetName: validManifest.assetName, sha256: validManifest.sha256,
+                architectures: validManifest.architectures, minSystemVersion: validManifest.minSystemVersion,
+                signature: validManifest.signature, appCDHash: String(repeating: "a", count: 40)
+            )
+            expect(!injectedCDManifest.verifySignature(publicKeyData: privateKey.publicKey.rawRepresentation), "Injecting appCDHash into signed universal manifest invalidates Ed25519 signature")
 
             // 纯 Ed25519 内容绑定：1) 相同包通过 DMG 绑定；2) 替换为另一个不同的 ad-hoc FocusKey.app 必须被拒绝！
             expect(

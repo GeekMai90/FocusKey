@@ -145,7 +145,7 @@ struct ReleaseManifestTool {
             architectures: inspected.architectures,
             minSystemVersion: inspected.minSystemVersion,
             signature: "",
-            appCDHash: inspected.appCDHashHex
+            appCDHash: inspected.architectures.count == 1 ? inspected.appCDHashHex : nil
         )
         let signature = try privateKey.signature(for: unsigned.canonicalPayload)
         return SignedReleaseManifest(
@@ -202,7 +202,7 @@ struct ReleaseManifestTool {
         print("  sha256: \(signed.sha256)")
         print("  architectures: \(signed.architectures.joined(separator: ","))")
         print("  minSystemVersion: \(signed.minSystemVersion ?? "")")
-        print("  appCDHash: \(signed.appCDHash ?? "")")
+        print("  appCDHash: \(signed.appCDHash ?? "<omitted for universal multi-arch>")")
     }
 
     private static func verifyManifestAgainstPublicKey(
@@ -224,6 +224,15 @@ struct ReleaseManifestTool {
             throw UpdateError.manifestInvalid("版本号无效")
         }
 
+        let declaredArchs = manifest.architectures.compactMap { HostArchitecture(rawValue: $0.lowercased()) }
+        guard !declaredArchs.isEmpty else {
+            throw UpdateError.manifestInvalid("清单未声明有效架构")
+        }
+        if declaredArchs.count > 1,
+           let cd = manifest.appCDHash?.trimmingCharacters(in: .whitespacesAndNewlines), !cd.isEmpty {
+            throw UpdateError.manifestInvalid("多架构通用镜像清单不得固定单一架构 appCDHash")
+        }
+
         let tmpDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("FocusKey-ManifestVerify-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
@@ -231,6 +240,7 @@ struct ReleaseManifestTool {
 
         let staged = tmpDir.appendingPathComponent("FocusKey.app", isDirectory: true)
         let anchor = ResolvedTrustAnchor.ed25519(publicKeyData: publicKeyData, developerIDTeamID: nil)
+        let osVersion = AppVersion.fromOperatingSystemVersion(ProcessInfo.processInfo.operatingSystemVersion)
         try Updater.extractAndVerifyStagedApp(
             from: dmgURL,
             to: staged,
@@ -238,10 +248,23 @@ struct ReleaseManifestTool {
             currentVersion: AppVersion("0.0.0")!,
             expectedBundleID: PublisherTrustPolicy.default.expectedBundleID,
             trustAnchor: anchor,
-            hostArch: HostArchitecture.current,
-            currentOSVersion: AppVersion.fromOperatingSystemVersion(ProcessInfo.processInfo.operatingSystemVersion),
+            hostArch: declaredArchs[0],
+            currentOSVersion: osVersion,
             manifest: manifest
         )
+        // 对清单声明的所有目标架构逐一验证兼容（确保通用包在 arm64 与 x86_64 两侧均可被更新器接受）。
+        for arch in declaredArchs.dropFirst() {
+            try Updater.verifyStagedApp(
+                at: staged,
+                expectedVersion: version,
+                currentVersion: AppVersion("0.0.0")!,
+                expectedBundleID: PublisherTrustPolicy.default.expectedBundleID,
+                trustAnchor: anchor,
+                hostArch: arch,
+                currentOSVersion: osVersion,
+                manifest: manifest
+            )
+        }
         guard Updater.verifyStagedBundleContentBinding(
             stagedApp: staged,
             dmgURL: dmgURL,
@@ -282,8 +305,15 @@ struct ReleaseManifestTool {
         let embeddedPublic = try embeddedPublicKeyData()
 
         let signed = try buildSignedManifest(dmgURL: dmgURL, privateKey: ephemeralPrivate)
+        if signed.architectures.count > 1 {
+            guard signed.appCDHash == nil else {
+                throw NSError(domain: "ReleaseManifestTool", code: 7, userInfo: [
+                    NSLocalizedDescriptionKey: "通用镜像清单不应写入单一 appCDHash"
+                ])
+            }
+        }
 
-        // 1. 使用对应临时公钥走完整生产验签路径 -> 必须通过
+        // 1. 使用对应临时公钥走完整生产验签路径（涵盖声明的全部架构与内容绑定）-> 必须通过
         try verifyManifestAgainstPublicKey(dmgURL: dmgURL, manifest: signed, publicKeyData: ephemeralPublic)
 
         // 2. 用生产内嵌公钥校验临时测试密钥签出的清单 -> 必须拒绝（验证密钥隔离）
@@ -293,7 +323,7 @@ struct ReleaseManifestTool {
             ])
         }
 
-        // 3. 篡改 version / sha256 / appCDHash -> 均必须拒绝
+        // 3. 篡改 version / sha256 / architectures / 注入 appCDHash -> 均必须拒绝
         let tamperedVersion = SignedReleaseManifest(
             version: "9.9.9", assetName: signed.assetName, sha256: signed.sha256,
             architectures: signed.architectures, minSystemVersion: signed.minSystemVersion,
@@ -304,12 +334,17 @@ struct ReleaseManifestTool {
             architectures: signed.architectures, minSystemVersion: signed.minSystemVersion,
             signature: signed.signature, appCDHash: signed.appCDHash
         )
+        let tamperedArch = SignedReleaseManifest(
+            version: signed.version, assetName: signed.assetName, sha256: signed.sha256,
+            architectures: ["arm64"], minSystemVersion: signed.minSystemVersion,
+            signature: signed.signature, appCDHash: signed.appCDHash
+        )
         let tamperedCD = SignedReleaseManifest(
             version: signed.version, assetName: signed.assetName, sha256: signed.sha256,
             architectures: signed.architectures, minSystemVersion: signed.minSystemVersion,
             signature: signed.signature, appCDHash: String(repeating: "f", count: 40)
         )
-        for (label, bad) in [("version", tamperedVersion), ("sha256", tamperedSHA), ("appCDHash", tamperedCD)] {
+        for (label, bad) in [("version", tamperedVersion), ("sha256", tamperedSHA), ("architectures", tamperedArch), ("appCDHash", tamperedCD)] {
             guard !bad.verifySignature(publicKeyData: ephemeralPublic) else {
                 throw NSError(domain: "ReleaseManifestTool", code: 8, userInfo: [
                     NSLocalizedDescriptionKey: "篡改 \(label) 后签名未拒绝"
@@ -317,7 +352,7 @@ struct ReleaseManifestTool {
             }
         }
 
-        print("DRY-RUN VERIFIED OK: \(dmgURL.lastPathComponent) (v\(signed.version), archs=\(signed.architectures.joined(separator: ",")), tamper-checks=3/3 rejected, prod-key-isolation=ok)")
+        print("DRY-RUN VERIFIED OK: \(dmgURL.lastPathComponent) (v\(signed.version), archs=\(signed.architectures.joined(separator: ",")), appCDHash=\(signed.appCDHash == nil ? "nil" : "set"), tamper-checks=4/4 rejected, prod-key-isolation=ok)")
     }
 
     private struct InspectedApp {
