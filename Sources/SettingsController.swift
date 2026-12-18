@@ -99,10 +99,7 @@ final class SettingsController: NSViewController {
         add.bezelStyle = .rounded
         add.image = NSImage(systemSymbolName: "plus", accessibilityDescription: nil)
         add.imagePosition = .imageLeading
-        add.attributedTitle = NSAttributedString(string: add.title, attributes: [
-            .font: NSFont.systemFont(ofSize: 13), .baselineOffset: 1.0,
-            .foregroundColor: NSColor.controlTextColor
-        ])
+        add.font = .systemFont(ofSize: 13)
         add.frame = NSRect(x: Columns.width - 100, y: 9, width: 100, height: 28)
         launcherHeader.addSubview(add)
         let settings = NSButton(image: NSImage(systemSymbolName: "gearshape", accessibilityDescription: "设置")!,
