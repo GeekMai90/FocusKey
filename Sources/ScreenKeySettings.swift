@@ -151,8 +151,8 @@ final class ScreenKeySettingsStore: ObservableObject {
     }
 
     func setEnabled(_ value: Bool) {
-        enabled = value
-        ScreenKeyPreferences.setEnabled(value, requestPermission: false)
+        let committed = ScreenKeyPreferences.setEnabled(value, requestPermission: false)
+        enabled = value ? (committed && ScreenKeyPreferences.enabled) : false
         refreshPermission()
     }
 

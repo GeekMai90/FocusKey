@@ -1,7 +1,7 @@
 /**
- * [INPUT]: 用户显式启用状态（CFPreferences 权威读写 + 父子 --screen-key-ipc 管道 fail-closed 同步）、Input Monitoring 授权、只读 Core Graphics 事件、输入源变化通知与 ScreenKeyOverlay
+ * [INPUT]: 用户显式启用状态（CFPreferences 权威读写 + 父子 --screen-key-ipc 管道四帧 fail-closed 同步）、Input Monitoring 授权、只读 Core Graphics 事件、输入源变化通知与 ScreenKeyOverlay
  * [OUTPUT]: 按需安装 listen-only 事件 tap、每事件前权威校验本地关闭门禁/跨进程状态/权限/安全输入、仅以键码集合追踪按压状态并把短暂组合键交给浮层
- * [POS]: 菜单栏进程唯一的按键观察入口，服务层不保留任何按键字符；关闭时先 fail-closed 停 tap 清浮层再完成持久化同步，IPC 硬错误安全关闭；有事件时零漏检，无事件空闲期借应用切换通知与 0.25s（容差 0.05s，上限 ≤0.3s）监测定时器及时清理，停用或休眠时零定时唤醒
+ * [POS]: 菜单栏进程唯一的按键观察入口，服务层不保留任何按键字符；关闭时先发 FKD 锁门禁停 tap 清浮层，仅 CFPreferencesAppSynchronize 成功后发 FKC；仅明确开启且同步成功发 FKE 解锁，普通 FKR 不解锁；半帧 EOF 与 IPC 硬错误均 fail-closed；事件路径逐事件校验安全状态，无事件空闲期由应用切换通知与 0.25s best-effort idle polling（受 macOS/run-loop 调度影响）清理，停用或休眠时零定时唤醒
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
 import AppKit
@@ -79,12 +79,14 @@ enum ScreenKeyPermission {
 enum ScreenKeySyncSignal {
     case disabled
     case disableCommitted
+    case enabled
     case reload
 }
 
 enum ScreenKeyChannelEvent: Equatable {
     case disabled
     case disableCommitted
+    case enabled
     case reload
     case channelError
 }
@@ -94,6 +96,7 @@ enum ScreenKeySyncWriter {
     private static var configured = false
     private static let disableFrame = Array("\u{1E}FKD\n".utf8)
     private static let disableCommitFrame = Array("\u{1E}FKC\n".utf8)
+    private static let enableFrame = Array("\u{1E}FKE\n".utf8)
     private static let reloadFrame = Array("\u{1E}FKR\n".utf8)
 
     @discardableResult
@@ -107,6 +110,7 @@ enum ScreenKeySyncWriter {
         switch signal {
         case .disabled: bytes = disableFrame
         case .disableCommitted: bytes = disableCommitFrame
+        case .enabled: bytes = enableFrame
         case .reload: bytes = reloadFrame
         }
         return bytes.withUnsafeBufferPointer { buffer in
@@ -131,6 +135,7 @@ enum ScreenKeySyncWriter {
 final class ScreenKeyParentChannel {
     private static let disableFrame = Data("\u{1E}FKD\n".utf8)
     private static let disableCommitFrame = Data("\u{1E}FKC\n".utf8)
+    private static let enableFrame = Data("\u{1E}FKE\n".utf8)
     private static let reloadFrame = Data("\u{1E}FKR\n".utf8)
 
     private var readHandle: FileHandle?
@@ -169,7 +174,7 @@ final class ScreenKeyParentChannel {
         return true
     }
 
-    func drainEvents() -> [ScreenKeyChannelEvent] {
+    func drainEvents(closing: Bool = false) -> [ScreenKeyChannelEvent] {
         guard let handle = readHandle else { return [] }
         let fd = handle.fileDescriptor
         var chunk = [UInt8](repeating: 0, count: 256)
@@ -195,13 +200,18 @@ final class ScreenKeyParentChannel {
             }
         }
         var events = consumeBufferedFrames()
-        if hardError {
+        let truncatedAtClose = (reachedEOF || closing) && !buffer.isEmpty
+        if hardError || truncatedAtClose {
             events.append(.channelError)
             close()
-        } else if reachedEOF {
+        } else if events.contains(.channelError) || reachedEOF || closing {
             close()
         }
         return events
+    }
+
+    func drainAndClose() -> [ScreenKeyChannelEvent] {
+        drainEvents(closing: true)
     }
 
     func close() {
@@ -228,10 +238,14 @@ final class ScreenKeyParentChannel {
             } else if prefix == Self.disableCommitFrame {
                 events.append(.disableCommitted)
                 buffer.removeFirst(5)
+            } else if prefix == Self.enableFrame {
+                events.append(.enabled)
+                buffer.removeFirst(5)
             } else if prefix == Self.reloadFrame {
                 events.append(.reload)
                 buffer.removeFirst(5)
             } else {
+                events.append(.channelError)
                 buffer.removeFirst(1)
             }
         }
@@ -276,29 +290,33 @@ enum ScreenKeyPreferences {
                             bezelEnabled: bezelEnabled, linger: linger, fade: fade)
     }
 
-    static func setEnabled(_ value: Bool, requestPermission: Bool = true) {
+    @discardableResult
+    static func setEnabled(_ value: Bool, requestPermission: Bool = true) -> Bool {
         guard !value || hasToggleShortcut else {
             defaults.set(false, forKey: "screenKey.enabled")
-            synchronizeAndNotify(.disabled)
-            return
+            return synchronizeDisable()
         }
-        defaults.set(value, forKey: "screenKey.enabled")
-        if value, requestPermission, ScreenKeyPermission.current != .granted {
+        if !value {
+            defaults.set(false, forKey: "screenKey.enabled")
+            return synchronizeDisable()
+        }
+        defaults.set(true, forKey: "screenKey.enabled")
+        if requestPermission, ScreenKeyPermission.current != .granted {
             ScreenKeyPermission.request()
         }
-        synchronizeAndNotify(value ? .reload : .disabled)
+        return synchronizeEnable()
     }
 
     static func set(_ value: Any, for key: String) {
         defaults.set(value, forKey: "screenKey." + key)
-        synchronizeAndNotify(.reload)
+        synchronizeReload()
     }
 
     static func saveColor(_ color: NSColor, for key: String) {
         let rgb = color.usingColorSpace(.deviceRGB) ?? color
         defaults.set([rgb.redComponent, rgb.greenComponent, rgb.blueComponent, rgb.alphaComponent],
                      forKey: "screenKey." + key)
-        synchronizeAndNotify(.reload)
+        synchronizeReload()
     }
 
     static func color(for key: String, fallback: NSColor) -> NSColor {
@@ -319,31 +337,50 @@ enum ScreenKeyPreferences {
 
     static func saveToggleShortcut(key: UInt32, modifiers: UInt32) {
         defaults.set(["key": key, "mods": modifiers], forKey: "screenKey.toggleShortcut")
-        synchronizeAndNotify(.reload)
+        synchronizeReload()
     }
 
-    static func clearToggleShortcut() {
+    @discardableResult
+    static func clearToggleShortcut() -> Bool {
         defaults.set(["cleared": true], forKey: "screenKey.toggleShortcut")
         defaults.set(false, forKey: "screenKey.enabled")
-        synchronizeAndNotify(.disabled)
+        return synchronizeDisable()
     }
 
-    private static func synchronizeAndNotify(_ signal: ScreenKeySyncSignal) {
-        switch signal {
-        case .disabled:
-            // Fail-closed: deliver disable signal before potentially blocking CFPreferences sync,
-            // then send commit confirmation once cfprefsd reflects the disabled state.
-            _ = ScreenKeySyncWriter.notifyParent(.disabled)
-            CFPreferencesAppSynchronize(kCFPreferencesCurrentApplication)
+    @discardableResult
+    private static func synchronizeDisable() -> Bool {
+        // Fail-closed: deliver disable frame before potentially blocking CFPreferences sync,
+        // and send FKC only after CFPreferencesAppSynchronize succeeds and cfprefsd confirms enabled=false.
+        _ = ScreenKeySyncWriter.notifyParent(.disabled)
+        let synced = CFPreferencesAppSynchronize(kCFPreferencesCurrentApplication)
+        let committed = synced && !authoritativeState().enabled
+        if committed {
             _ = ScreenKeySyncWriter.notifyParent(.disableCommitted)
+        }
+        notifyChanged()
+        return committed
+    }
+
+    @discardableResult
+    private static func synchronizeEnable() -> Bool {
+        // Explicit enable: send dedicated FKE only after CFPreferencesAppSynchronize succeeds
+        // and authoritative preferences confirm enabled=true; otherwise fail-closed back to disabled.
+        let synced = CFPreferencesAppSynchronize(kCFPreferencesCurrentApplication)
+        let committed = synced && authoritativeState().enabled
+        if committed && ScreenKeySyncWriter.notifyParent(.enabled) {
             notifyChanged()
-        case .disableCommitted:
-            CFPreferencesAppSynchronize(kCFPreferencesCurrentApplication)
-            _ = ScreenKeySyncWriter.notifyParent(.disableCommitted)
-            notifyChanged()
-        case .reload:
-            // Flush updated preferences to cfprefsd before notifying parent to reload/enable.
-            CFPreferencesAppSynchronize(kCFPreferencesCurrentApplication)
+            return true
+        }
+        defaults.set(false, forKey: "screenKey.enabled")
+        _ = synchronizeDisable()
+        return false
+    }
+
+    private static func synchronizeReload() {
+        // Ordinary setting updates (style/mode/shortcut) flush first and send FKR,
+        // which never unlocks a parent disabledLatch.
+        let synced = CFPreferencesAppSynchronize(kCFPreferencesCurrentApplication)
+        if synced {
             _ = ScreenKeySyncWriter.notifyParent(.reload)
             notifyChanged()
         }
@@ -421,6 +458,7 @@ final class ScreenKeyDisplay: NSObject {
     }
 
     func attachSettingsChannel(_ readHandle: FileHandle) {
+        detachSettingsChannel()
         let attached = parentChannel.attach(handle: readHandle) { [weak self] events in
             self?.handleChannelEvents(events)
         }
@@ -430,7 +468,10 @@ final class ScreenKeyDisplay: NSObject {
     }
 
     func detachSettingsChannel() {
-        parentChannel.close()
+        let events = parentChannel.drainAndClose()
+        if !events.isEmpty && !stopped {
+            _ = applyChannelEvents(events)
+        }
     }
 
     private func handleChannelEvents(_ events: [ScreenKeyChannelEvent]) {
@@ -460,9 +501,21 @@ final class ScreenKeyDisplay: NSObject {
                     disabledLatch = true
                     forceTeardown(detachShortcut: true)
                 }
+            case .enabled:
+                let state = ScreenKeyPreferences.authoritativeState()
+                if state.enabled {
+                    disabledLatch = false
+                    needsReload = true
+                } else {
+                    disabledLatch = true
+                    needsReload = false
+                    forceTeardown(detachShortcut: !state.hasToggleShortcut)
+                }
             case .reload:
-                disabledLatch = false
-                needsReload = true
+                // Ordinary settings/style reloads never unlock a latched fail-closed state.
+                if !disabledLatch {
+                    needsReload = true
+                }
             case .channelError:
                 needsReload = false
                 failClosedFromChannelError()
@@ -496,8 +549,8 @@ final class ScreenKeyDisplay: NSObject {
             disabledLatch = true
             pendingEnabledNotice = false
             forceTeardown(detachShortcut: true)
-            ScreenKeyPreferences.setEnabled(false, requestPermission: false)
-            if !ScreenKeyPreferences.authoritativeState().enabled {
+            let committed = ScreenKeyPreferences.setEnabled(false, requestPermission: false)
+            if committed && !ScreenKeyPreferences.authoritativeState().enabled {
                 disabledLatch = false
             }
             return
@@ -507,15 +560,21 @@ final class ScreenKeyDisplay: NSObject {
             disabledLatch = true
             pendingEnabledNotice = false
             forceTeardown(detachShortcut: false)
-            ScreenKeyPreferences.setEnabled(false)
-            if !ScreenKeyPreferences.authoritativeState().enabled {
+            let committed = ScreenKeyPreferences.setEnabled(false)
+            if committed && !ScreenKeyPreferences.authoritativeState().enabled {
                 disabledLatch = false
             }
             return
         }
+        let committed = ScreenKeyPreferences.setEnabled(true)
+        guard committed, ScreenKeyPreferences.authoritativeState().enabled else {
+            disabledLatch = true
+            pendingEnabledNotice = false
+            forceTeardown(detachShortcut: !ScreenKeyPreferences.authoritativeState().hasToggleShortcut)
+            return
+        }
         disabledLatch = false
         pendingEnabledNotice = true
-        ScreenKeyPreferences.setEnabled(true)
         reload()
     }
 
@@ -581,6 +640,7 @@ final class ScreenKeyDisplay: NSObject {
 
     private func startPermissionTimerIfNeeded() {
         guard permissionTimer == nil else { return }
+        // 0.25s best-effort idle polling while active; actual firing depends on macOS / run-loop scheduling.
         let timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
             self?.refreshPermissionState()
         }
