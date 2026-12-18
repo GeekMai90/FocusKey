@@ -1,16 +1,20 @@
 /**
- * [INPUT]: FocusMark、用户应用清单、ChatApp 聚焦能力、KeyboardEngine 和 SettingsController
- * [OUTPUT]: 菜单栏左键打开启动器，右键设置直达独立设置页
- * [POS]: 两进程交接 Carbon 热键，键盘增强始终由菜单栏进程持有，退出时恢复映射
+ * [INPUT]: FocusMark、用户应用清单、ChatApp 聚焦能力、KeyboardEngine、Updater、UpdateSwapper 和 SettingsController
+ * [OUTPUT]: 菜单栏左键打开启动器，右键直达设置与检查更新，后台单次重调度静默检查，支持 --update-helper 原子替换与启动确认
+ * [POS]: 两进程交接 Carbon 热键并严格核验父进程身份，键盘增强始终由菜单栏进程持有，退出时恢复映射
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
 import AppKit
 import Carbon
+import Darwin
 import OSLog
 
 @main
 struct FocusKey {
     static func main() {
+        if CommandLine.arguments.contains("--update-helper") {
+            exit(UpdateSwapper.runCLI(arguments: CommandLine.arguments))
+        }
         let app = NSApplication.shared
         let delegate = Delegate()
         app.delegate = delegate
@@ -25,6 +29,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var apps = [AppEntry]()
     private var panel: Process?
     private var control: FileHandle?
+    private var updateMenuItem: NSMenuItem?
     var item: NSStatusItem!
     private var window: NSWindow?
     let menu = NSMenu()
@@ -40,10 +45,11 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 if page == nil { handle.readabilityHandler = nil }
                 DispatchQueue.main.async {
                     guard let page else { NSApp.terminate(nil); return }
-                    self?.presentWindow(settings: page == 2)
+                    self?.presentWindow(settings: page >= 2, checkUpdates: page == 3)
                 }
             }
-            presentWindow(settings: CommandLine.arguments.contains("--system-options"))
+            let check = CommandLine.arguments.contains("--check-updates")
+            presentWindow(settings: check || CommandLine.arguments.contains("--system-options"), checkUpdates: check)
             return
         }
         keyboard = KeyboardEngine()
@@ -54,12 +60,59 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         item.button?.target = self
         item.button?.action = #selector(statusClick)
         item.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
-        menu.addItem(withTitle:"FocusKey 设置…",action:#selector(openSettings),keyEquivalent:",").target = self
+        menu.addItem(withTitle: "FocusKey 设置…", action: #selector(openSettings), keyEquivalent: ",").target = self
+        let updateItem = menu.addItem(withTitle: "检查更新…", action: #selector(checkUpdates), keyEquivalent: "")
+        updateItem.target = self
+        updateMenuItem = updateItem
         menu.addItem(.separator())
-        menu.addItem(withTitle:"退出 FocusKey",action:#selector(NSApplication.terminate(_:)),keyEquivalent:"q")
+        menu.addItem(withTitle: "退出 FocusKey", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        DistributedNotificationCenter.default().addObserver(self, selector: #selector(refreshUpdateMenu),
+            name: Updater.availableNotification, object: nil)
+        Updater.startBackgroundChecks { [weak self] release in
+            self?.applyUpdateMenu(release)
+        }
+        UpdateSwapper.writeLaunchConfirmationIfRequested()
+        if let swapFailure = Updater.consumeSwapFailure() {
+            DispatchQueue.main.async { [weak self] in
+                self?.presentSwapFailureAlert(swapFailure)
+            }
+        }
         if !UserDefaults.standard.bool(forKey: "introducedFocusMark") {
             show()
             UserDefaults.standard.set(true, forKey: "introducedFocusMark")
+        }
+    }
+
+    private func presentSwapFailureAlert(_ reason: String) {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "自动更新未完成"
+        alert.informativeText = "\(reason)\n你可以稍后重试，或前往 GitHub 官方发布页手动下载安装。"
+        alert.addButton(withTitle: "前往 GitHub 下载")
+        alert.addButton(withTitle: "好").keyEquivalent = "\u{1b}"
+        if alert.runModal() == .alertFirstButtonReturn {
+            if !NSWorkspace.shared.open(Updater.releasesPage) {
+                let fallback = NSAlert()
+                fallback.messageText = "无法打开浏览器"
+                fallback.informativeText = "请手动访问：\n\(Updater.releasesPage.absoluteString)"
+                fallback.addButton(withTitle: "好")
+                fallback.runModal()
+            }
+        }
+    }
+
+    @objc private func refreshUpdateMenu() {
+        applyUpdateMenu(Updater.cachedRelease)
+    }
+
+    private func applyUpdateMenu(_ release: UpdateRelease?) {
+        if let release {
+            updateMenuItem?.title = "发现新版本 v\(release.version)…"
+            item?.button?.toolTip = "FocusKey（有新版本 v\(release.version)）"
+        } else {
+            updateMenuItem?.title = "检查更新…"
+            item?.button?.toolTip = "FocusKey"
         }
     }
 
@@ -76,14 +129,30 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func windowDidBecomeKey(_ notification: Notification) { (window?.contentViewController as? SettingsController)?.refresh() }
     func windowDidResignKey(_ notification: Notification) { (window?.contentViewController as? SettingsController)?.stopRecording() }
     func windowWillClose(_ notification: Notification) {
+        (window?.contentViewController as? SettingsController)?.cancelUpdate()
         apps.forEach { $0.shortcut.stop() }
         window = nil
         if settingsOnly { NSApp.terminate(nil) }
     }
 
+    private func resolveParentPID() -> pid_t {
+        guard let index = CommandLine.arguments.firstIndex(of: "--parent-pid"),
+              index + 1 < CommandLine.arguments.count,
+              let pid = pid_t(CommandLine.arguments[index + 1]),
+              ProcessIdentity.verifyParentMenuBarProcess(claimedParentPID: pid) else {
+            return 0
+        }
+        return pid
+    }
+
     private func makeWindow() -> NSWindow {
-        let window = NSWindow(contentViewController:SettingsController(apps: apps))
-        window.styleMask = [.titled,.closable,.miniaturizable]
+        let controller = SettingsController(
+            apps: apps,
+            parentPID: settingsOnly ? resolveParentPID() : 0,
+            requiresVerifiedParent: settingsOnly
+        )
+        let window = NSWindow(contentViewController: controller)
+        window.styleMask = [.titled, .closable, .miniaturizable]
         window.title = "FocusKey"
         window.titlebarAppearsTransparent = true
         window.titlebarSeparatorStyle = .none
@@ -94,6 +163,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        Updater.stopBackgroundChecks()
         keyboard?.stop()
         try? control?.close()
     }
@@ -101,18 +171,21 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     // --- 设置窗口只在用户打开期间占用图形资源 ---
     @objc func show() { openWindow(settings: false) }
     @objc private func openSettings() { openWindow(settings: true) }
+    @objc private func checkUpdates() { openWindow(settings: true, checkUpdates: true) }
 
-    private func openWindow(settings: Bool) {
-        if settingsOnly { presentWindow(settings: settings); return }
+    private func openWindow(settings: Bool, checkUpdates: Bool = false) {
+        if settingsOnly { presentWindow(settings: settings, checkUpdates: checkUpdates); return }
         if let panel {
-            if panel.isRunning { try? control?.write(contentsOf: Data([settings ? 2 : 1])) }
+            let code: UInt8 = checkUpdates ? 3 : (settings ? 2 : 1)
+            if panel.isRunning { try? control?.write(contentsOf: Data([code])) }
             return
         }
         guard let executable = Bundle.main.executableURL else { return }
         let child = Process()
         child.executableURL = executable
-        child.arguments = ["--settings-window"]
-        if settings { child.arguments?.append("--system-options") }
+        child.arguments = ["--settings-window", "--parent-pid", String(ProcessInfo.processInfo.processIdentifier)]
+        if settings || checkUpdates { child.arguments?.append("--system-options") }
+        if checkUpdates { child.arguments?.append("--check-updates") }
         let pipe = Pipe()
         child.standardInput = pipe
         child.terminationHandler = { [weak self] _ in
@@ -138,12 +211,18 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         keyboard?.reload(forceMapping: false)
     }
 
-    private func presentWindow(settings: Bool) {
+    private func presentWindow(settings: Bool, checkUpdates: Bool = false) {
         let window = self.window ?? makeWindow()
         self.window = window
-        NSApp.activate(ignoringOtherApps:true)
+        NSApp.activate(ignoringOtherApps: true)
         if let controller = window.contentViewController as? SettingsController {
-            if settings { controller.showSettings() } else { controller.showLauncher() }
+            if checkUpdates {
+                controller.showUpdateCheck()
+            } else if settings {
+                controller.showSettings()
+            } else {
+                controller.showLauncher()
+            }
         }
         if window.isMiniaturized { window.deminiaturize(nil) }
         window.makeKeyAndOrderFront(nil)
