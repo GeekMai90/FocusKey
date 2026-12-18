@@ -23,7 +23,7 @@ struct FocusKey {
     }
 }
 
-final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuItemValidation {
+final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate, NSMenuItemValidation {
     private let settingsOnly = CommandLine.arguments.contains("--settings-window")
     private var keyboard: KeyboardEngine?
     private var apps = [AppEntry]()
@@ -72,16 +72,23 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuI
         item.button?.target = self
         item.button?.action = #selector(statusClick)
         item.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
-        menu.addItem(withTitle: "FocusKey 设置…", action: #selector(openSettings), keyEquivalent: ",").target = self
-        let screenKeyItem = menu.addItem(withTitle: "屏幕键显示", action: #selector(toggleScreenKey), keyEquivalent: "")
+        menu.delegate = self
+        let settingsItem = menu.addItem(withTitle: "设置", action: #selector(openSettings), keyEquivalent: "")
+        settingsItem.target = self
+        settingsItem.image = nil
+        let screenKeyItem = menu.addItem(withTitle: "屏幕按键显示", action: #selector(toggleScreenKey), keyEquivalent: "")
         screenKeyItem.target = self
+        screenKeyItem.image = nil
         screenKeyMenuItem = screenKeyItem
         refreshScreenKeyMenu()
-        let updateItem = menu.addItem(withTitle: "检查更新…", action: #selector(checkUpdates), keyEquivalent: "")
+        let updateItem = menu.addItem(withTitle: "检查更新", action: #selector(checkUpdates), keyEquivalent: "")
         updateItem.target = self
+        updateItem.image = nil
         updateMenuItem = updateItem
         menu.addItem(.separator())
-        menu.addItem(withTitle: "退出 FocusKey", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        let quitItem = menu.addItem(withTitle: "退出", action: #selector(quitApp), keyEquivalent: "")
+        quitItem.target = self
+        quitItem.image = nil
         DistributedNotificationCenter.default().addObserver(self, selector: #selector(refreshUpdateMenu),
             name: Updater.availableNotification, object: nil)
         Updater.startBackgroundChecks { [weak self] release in
@@ -133,6 +140,10 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuI
         refreshScreenKeyMenu()
     }
 
+    @objc private func quitApp() {
+        NSApp.terminate(nil)
+    }
+
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
         if menuItem === screenKeyMenuItem {
             return ScreenKeyPreferences.hasToggleShortcut
@@ -142,31 +153,21 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuI
 
     private func refreshScreenKeyMenu() {
         guard let screenKeyMenuItem else { return }
+        screenKeyMenuItem.title = "屏幕按键显示"
         guard ScreenKeyPreferences.hasToggleShortcut else {
             screenKeyMenuItem.state = .off
             screenKeyMenuItem.isEnabled = false
-            screenKeyMenuItem.title = "屏幕键显示（未设置快捷键）"
             return
         }
         screenKeyMenuItem.isEnabled = true
         screenKeyMenuItem.state = ScreenKeyPreferences.enabled ? .on : .off
-        if ScreenKeyPreferences.enabled, screenKey?.permission != .granted {
-            screenKeyMenuItem.title = "屏幕键显示（等待输入监控授权）"
-        } else if ScreenKeyPreferences.enabled, screenKey?.isCapturing == true {
-            screenKeyMenuItem.title = "屏幕键显示（已开启）"
-        } else if ScreenKeyPreferences.enabled {
-            screenKeyMenuItem.title = "屏幕键显示（暂未监听）"
-        } else {
-            screenKeyMenuItem.title = "屏幕键显示"
-        }
     }
 
     private func applyUpdateMenu(_ release: UpdateRelease?) {
+        updateMenuItem?.title = "检查更新"
         if let release {
-            updateMenuItem?.title = "发现新版本 v\(release.version)…"
             item?.button?.toolTip = "FocusKey（有新版本 v\(release.version)）"
         } else {
-            updateMenuItem?.title = "检查更新…"
             item?.button?.toolTip = "FocusKey"
         }
     }
@@ -174,9 +175,17 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuI
     @objc private func statusClick() {
         guard let button = item.button else { return }
         if NSApp.currentEvent?.type == .rightMouseUp || NSApp.currentEvent?.modifierFlags.contains(.control) == true {
-            menu.popUp(positioning: nil, at: NSPoint(x: 0, y: button.bounds.maxY + 4), in: button)
+            refreshScreenKeyMenu()
+            item.menu = menu
+            button.performClick(nil)
         } else {
             show()
+        }
+    }
+
+    func menuDidClose(_ menu: NSMenu) {
+        if menu === self.menu {
+            item.menu = nil
         }
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
