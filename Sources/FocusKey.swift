@@ -73,7 +73,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuD
         item.button?.action = #selector(statusClick)
         item.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
         menu.delegate = self
-        let settingsItem = menu.addItem(withTitle: "设置", action: #selector(openSettings), keyEquivalent: "")
+        let settingsItem = menu.addItem(withTitle: "设置", action: #selector(openGeneralPanel), keyEquivalent: "")
         settingsItem.target = self
         settingsItem.image = nil
         let screenKeyItem = menu.addItem(withTitle: "屏幕按键显示", action: #selector(toggleScreenKey), keyEquivalent: "")
@@ -105,7 +105,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuD
         } else if CommandLine.arguments.contains("--about") {
             openAbout()
         } else if CommandLine.arguments.contains("--system-options") {
-            openSettings()
+            openGeneralPanel()
         } else if !UserDefaults.standard.bool(forKey: "introducedFocusMark") {
             show()
             UserDefaults.standard.set(true, forKey: "introducedFocusMark")
@@ -239,7 +239,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuD
 
     // --- 设置窗口只在用户打开期间占用图形资源 ---
     @objc func show() { openWindow(settings: false) }
-    @objc private func openSettings() { openWindow(settings: true) }
+    @objc private func openGeneralPanel() { openWindow(settings: true) }
     @objc private func openAbout() { openWindow(settings: false, about: true) }
     @objc private func checkUpdates() { openWindow(settings: true, checkUpdates: true) }
 
