@@ -1,7 +1,7 @@
 /**
  * [INPUT]: 辅助功能信任状态、Input Monitoring 状态、SMAppService 登录项、GitHub 版本更新与发布者信任状态、键盘偏好与菜单栏进程反馈
- * [OUTPUT]: SystemOptionsStore 共享状态桥接与通用页/键盘增强页原生 Grouped Form 视图，异常或降级时提供安全手动入口
- * [POS]: 单一事实来源读取并回写系统权限、开机启动、软件更新与键盘增强偏好，不复制偏好状态
+ * [OUTPUT]: SystemOptionsStore 共享状态桥接与通用页（启动与权限）/按键映射页原生 Grouped Form 视图，异常或降级时提供安全手动入口
+ * [POS]: 单一事实来源读取并回写系统权限、开机启动、软件更新（由关于页展示）与按键映射偏好，不复制偏好状态
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
 import AppKit
@@ -327,7 +327,7 @@ final class SystemOptionsStore: ObservableObject {
             info += "\n当前运行环境不支持原地替换，下载并校验完成后请手动拖入「应用程序」。"
         case .autoInstallInPlace:
             if AXIsProcessTrusted() {
-                info += "\n更新后如自动聚焦或键盘增强未生效，请在系统设置中重新勾选辅助功能。"
+                info += "\n更新后如自动聚焦或按键映射未生效，请在系统设置中重新勾选辅助功能。"
             }
         }
         alert.informativeText = info
@@ -542,44 +542,15 @@ struct GeneralSettingsPage: View {
                         .toggleStyle(.switch)
                         .accessibilityLabel("开机启动")
                 }
-
-                HStack(spacing: 12) {
-                    SettingsRowLabel(
-                        title: "软件更新",
-                        subtitle: nil,
-                        icon: "arrow.triangle.2.circlepath"
-                    )
-                    Spacer(minLength: 12)
-                    Text(store.updateStatusText)
-                        .font(.callout)
-                        .foregroundStyle(store.updateStatusColor)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                        .help(store.updateStatusText)
-                    if store.isUpdateAvailable {
-                        Button(store.updateButtonTitle) {
-                            store.performUpdateAction()
-                        }
-                        .controlSize(.small)
-                        .disabled(!store.updateButtonEnabled)
-                        .adaptiveGlassButton(prominent: true)
-                    } else {
-                        Button(store.updateButtonTitle) {
-                            store.performUpdateAction()
-                        }
-                        .controlSize(.small)
-                        .disabled(!store.updateButtonEnabled)
-                    }
-                }
             } header: {
-                Text("启动与更新")
+                Text("启动")
             }
 
             Section {
                 HStack(spacing: 12) {
                     SettingsRowLabel(
                         title: "辅助功能",
-                        subtitle: "用于自动聚焦输入框与键盘增强",
+                        subtitle: "用于自动聚焦输入框与按键映射",
                         icon: "accessibility"
                     )
                     Spacer(minLength: 12)
@@ -613,7 +584,7 @@ struct GeneralSettingsPage: View {
             } header: {
                 Text("系统权限")
             } footer: {
-                Text("辅助功能用于 ChatGPT、豆包与微信的输入框聚焦及 Hyper / Meh / Vim 键盘增强。输入监控默认关闭，仅在你主动开启「按键显示」并授权后于内存短暂显示按键，停留与淡出结束后立即清除，绝不写入日志或文件。更改系统设置后返回此窗口即可自动同步状态。")
+                Text("辅助功能用于 ChatGPT、豆包与微信的输入框聚焦及 Hyper / Meh / Vim 按键映射。输入监控默认关闭，仅在你主动开启「按键显示」并授权后于内存短暂显示按键，停留与淡出结束后立即清除，绝不写入日志或文件。更改系统设置后返回此窗口即可自动同步状态。")
             }
         }
         .formStyle(.grouped)
@@ -621,7 +592,7 @@ struct GeneralSettingsPage: View {
     }
 }
 
-// MARK: - 键盘增强页（原生 Grouped Form）
+// MARK: - 按键映射页（原生 Grouped Form）
 
 struct KeyboardSettingsPage: View {
     @ObservedObject var store: SystemOptionsStore
@@ -671,7 +642,7 @@ struct KeyboardSettingsPage: View {
             } header: {
                 Text("按键映射与导航")
             } footer: {
-                Text("键盘增强仅在启用对应开关且实体按键触发时工作，不会读取或记录输入内容；停用后自动撤销临时 Caps Lock 映射。")
+                Text("按键映射仅在启用对应开关且实体按键触发时工作，不会读取或记录输入内容；停用后自动撤销临时 Caps Lock 映射。")
             }
 
             if !store.keyboardError.isEmpty {

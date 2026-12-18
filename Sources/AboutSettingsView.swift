@@ -48,7 +48,7 @@ struct AboutSettingsView: View {
                             .monospacedDigit()
                     }
 
-                    Text("轻量的 macOS 菜单栏应用快捷启动器与键盘辅助工具。\n支持全局热键呼出、聊天输入框聚焦、键盘增强与按需屏幕按键显示。")
+                    Text("轻量的 macOS 菜单栏应用快捷启动器与键盘辅助工具。\n支持全局热键呼出、聊天输入框聚焦、按键映射与按需屏幕按键显示。")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)

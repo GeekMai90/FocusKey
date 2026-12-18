@@ -20,7 +20,7 @@ enum SettingsSection: String, CaseIterable, Identifiable, Hashable {
         switch self {
         case .general: return "通用"
         case .launcher: return "快捷启动"
-        case .keyboard: return "键盘增强"
+        case .keyboard: return "按键映射"
         case .screenKey: return "按键显示"
         case .about: return "关于"
         }
@@ -28,7 +28,7 @@ enum SettingsSection: String, CaseIterable, Identifiable, Hashable {
 
     var subtitle: String {
         switch self {
-        case .general: return "管理开机启动、系统权限与版本更新"
+        case .general: return "管理开机启动与系统权限"
         case .launcher: return "为常用应用绑定全局快捷键，部分聊天应用支持自动聚焦输入框"
         case .keyboard: return "配置 Caps Lock、右 Option 修饰键与 Vim 方向导航"
         case .screenKey: return "在屏幕浮层短暂显示按下的组合键与点击，纯内存运行不记录输入"
@@ -59,15 +59,15 @@ enum SettingsSection: String, CaseIterable, Identifiable, Hashable {
     var searchKeywords: [String] {
         switch self {
         case .general:
-            return ["通用", "开机", "启动", "登录", "更新", "版本", "权限", "辅助功能", "输入监控", "隐私", "general", "update", "login", "accessibility", "privacy"]
+            return ["通用", "开机", "启动", "登录", "权限", "辅助功能", "输入监控", "隐私", "general", "login", "accessibility", "privacy"]
         case .launcher:
             return ["快捷启动", "应用", "热键", "快捷键", "聚焦", "输入框", "添加应用", "ChatGPT", "豆包", "微信", "launcher", "shortcut", "focus"]
         case .keyboard:
-            return ["键盘增强", "Caps Lock", "Hyper", "Meh", "Esc", "Option", "Vim", "方向键", "修饰键", "keyboard", "navigation"]
+            return ["按键映射", "键盘增强", "改键", "Caps Lock", "Hyper", "Meh", "Esc", "Option", "Vim", "方向键", "修饰键", "keyboard", "navigation", "remap"]
         case .screenKey:
             return ["按键显示", "屏幕", "浮层", "输入监控", "鼠标点击", "字体", "颜色", "停留", "淡出", "样式", "Default", "Minimal", "Svelte", "screen", "overlay"]
         case .about:
-            return ["关于", "版本", "构建", "更新", "开源", "协议", "GitHub", "MIT", "FocusKey", "about", "version", "license", "release"]
+            return ["关于", "版本", "构建", "更新", "软件更新", "开源", "协议", "GitHub", "MIT", "FocusKey", "about", "version", "update", "license", "release"]
         }
     }
 
