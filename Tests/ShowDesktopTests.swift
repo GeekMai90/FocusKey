@@ -1,7 +1,7 @@
 /**
  * [INPUT]: ShowDesktop 与模拟应用实例
  * [OUTPUT]: 校验多应用隐藏、后台补隐藏与主线程回退、快速连按和按需重新打开
- * [POS]: 隔离测试，不操作真实应用
+ * [POS]: 隔离测试，等待异步回调完成，不操作真实应用
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
 import AppKit
@@ -30,6 +30,15 @@ private final class App: DesktopApplication {
 
 @main
 enum ShowDesktopTests {
+    // CI 上后台任务和主队列回退可能跨过固定等待窗口，等待结果时继续处理主队列。
+    private static func waitUntil(_ message: String, _ ready: () -> Bool) {
+        let deadline = DispatchTime.now() + 5
+        while !ready() {
+            precondition(DispatchTime.now() < deadline, message)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+    }
+
     static func main() {
         let desktop = ShowDesktop<App>()
         let back = App(), middle = App(), front = App(), original = App(), quit = App()
@@ -42,7 +51,7 @@ enum ShowDesktopTests {
         precondition(back.isHidden && front.isHidden && !middle.isHidden)
         quit.isTerminated = true
         middle.canHide = true
-        RunLoop.main.run(until: Date().addingTimeInterval(0.25))
+        waitUntil("后台补隐藏未完成") { middle.isHidden }
         precondition(shown().isEmpty && middle.attempts == 2 && original.attempts == 0)
         // 第一次复查后手动打开的应用不能被第二次复查重新隐藏。
         back.isHidden = false
@@ -65,8 +74,7 @@ enum ShowDesktopTests {
             slow.resumeRetry = resume
             var command: ShowDesktop<App>? = ShowDesktop()
             command?.perform(apps: [slow], front: slow, visibleApps: { [slow] })
-            RunLoop.main.run(until: Date().addingTimeInterval(0.21))
-            precondition(started.wait(timeout: .now() + 1) == .success)
+            waitUntil("后台重试未启动") { started.wait(timeout: .now()) == .success }
             if disable { command = nil }
             else { command?.perform(apps: [], front: nil, visibleApps: { [] }) }
             resume.signal()
