@@ -1,7 +1,7 @@
 /**
- * [INPUT]: 四项可选按键映射、系统 HID 映射和键盘事件
- * [OUTPUT]: 默认屏蔽三组诊断快捷键，按需处理 Hyper、Meh、单击 Esc 和导航
- * [POS]: 菜单栏进程在主线程即时清理停用的按键状态，串行队列按请求顺序安装或撤回映射，不读取字符或保存按键历史
+ * [INPUT]: 五项可选按键映射、系统 HID 映射和键盘事件
+ * [OUTPUT]: 默认屏蔽三组诊断快捷键，按需处理 Hyper、Meh、单击 Esc、导航与显示桌面
+ * [POS]: 菜单栏进程在主线程即时清理停用的按键状态，普通偏好变更复用稳定的 Hyper 映射，串行队列按请求顺序安装或撤回映射，不读取字符或保存按键历史
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
 import AppKit
@@ -9,8 +9,9 @@ import Carbon
 import OSLog
 
 enum KeyFeature: String, CaseIterable {
-    case hyper, escape, meh, navigation
+    case hyper, escape, meh, navigation, desktop
     var enabled: Bool { UserDefaults.standard.bool(forKey: "keyboard." + rawValue) }
+    static let preferencesOnly = "preferencesOnly"
     static let changed = Notification.Name("com.geekmai.focuskey.keyboard.changed")
     static let status = Notification.Name("com.geekmai.focuskey.keyboard.status")
 }
@@ -21,6 +22,7 @@ final class KeyboardEngine: NSObject {
         static let hyper = FeatureMask(rawValue: 1 << 0)
         static let escape = FeatureMask(rawValue: 1 << 1)
         static let meh = FeatureMask(rawValue: 1 << 2)
+        static let desktop = FeatureMask(rawValue: 1 << 4)
         static let navigation = FeatureMask(rawValue: 1 << 3)
     }
 
@@ -37,6 +39,7 @@ final class KeyboardEngine: NSObject {
     private var alone = false
     private var optionDown = false
     private enum Route { case block, arrow(Int, Bool), modified(CGEventFlags) }
+    private var desktop = ShowDesktop<NSRunningApplication>()
     private var routes = [Int: Route]()
     private let meh: CGEventFlags = [.maskControl, .maskAlternate, .maskShift]
     private let hyper: CGEventFlags = [.maskControl, .maskAlternate, .maskShift, .maskCommand]
@@ -71,6 +74,7 @@ final class KeyboardEngine: NSObject {
         tap = nil
         source = nil
         activeMask = 0
+        desktop = .init()
         features = []
     }
 
@@ -81,8 +85,10 @@ final class KeyboardEngine: NSObject {
         capsQueue.sync { CapsMapping.restore() }
     }
 
-    @objc private func reloadFromNotification() {
-        reload(forceMapping: true)
+    @objc private func reloadFromNotification(_ note: Notification) {
+        // 唤醒、旧版通知、权限变化和手动重试始终重新核对 HID。
+        let preferencesOnly = note.name == KeyFeature.changed && note.object as? String == KeyFeature.preferencesOnly
+        reload(forceMapping: !preferencesOnly)
     }
 
     func reload(forceMapping: Bool = true) {
@@ -93,6 +99,7 @@ final class KeyboardEngine: NSObject {
         if KeyFeature.hyper.enabled { desired.insert(.hyper) }
         if desired.contains(.hyper), KeyFeature.escape.enabled { desired.insert(.escape) }
         if KeyFeature.meh.enabled { desired.insert(.meh) }
+        if KeyFeature.desktop.enabled { desired.insert(.desktop) }
         if KeyFeature.navigation.enabled { desired.insert(.navigation) }
         // 即使没有选择改键，也要拦截直接按下四个修饰键的诊断组合。
         let wantHyper = desired.contains(.hyper)
@@ -142,6 +149,7 @@ final class KeyboardEngine: NSObject {
         }
         if !next.contains(.hyper) { capsDown = nil; alone = false }
         if !next.contains(.meh) { optionDown = false }
+        if !next.contains(.desktop) { desktop = .init() }
         features = next
         return true
     }
@@ -243,6 +251,15 @@ final class KeyboardEngine: NSObject {
             let full = event.flags.union(extra).isSuperset(of: hyper)
             if full && Self.isDiagnosticKey(key) {
                 routes[key] = .block
+            } else if full && features.contains(.desktop) && key == kVK_ANSI_Quote {
+                routes[key] = .block
+                // 应用切换离开事件回调执行，长按或事件流重置后的重复帧不触发。
+                if event.getIntegerValueField(.keyboardEventAutorepeat) == 0 {
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self, self.features.contains(.desktop) else { return }
+                        self.desktop.perform()
+                    }
+                }
             } else if full && features.contains(.navigation), let arrow = Self.arrowKey(for: key) {
                 routes[key] = .arrow(arrow, key == kVK_ANSI_Semicolon)
             } else if !extra.isEmpty {

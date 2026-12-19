@@ -1,7 +1,7 @@
 /**
  * [INPUT]: AppEntry 的热键、NSWorkspace 图标、SettingsShell、SystemOptionsStore、ScreenKeySettingsStore 与 AboutSettingsView，依赖 NSOpenPanel 选择应用
  * [OUTPUT]: 基于 NSHostingController + SwiftUI NavigationSplitView 的 macOS 26 Tahoe 液态玻璃五分区设置窗口（通用、快捷启动、按键映射、按键显示、关于）
- * [POS]: 保持与 FocusKey 菜单栏/子进程 IPC 兼容，以原生加宽浮动液态玻璃侧边栏、常驻统一工具栏（ToolbarSpacer 防止无按钮分区 chrome 塌陷，仅快捷启动显示添加按钮）与 Grouped Form 呈现全部既有功能，更新检查直达关于页，不复制偏好状态
+ * [POS]: 按需初始化按键显示页，保持与 FocusKey 菜单栏/子进程 IPC 兼容，以原生加宽浮动液态玻璃侧边栏、常驻统一工具栏（ToolbarSpacer 防止无按钮分区 chrome 塌陷，仅快捷启动显示添加按钮）与 Grouped Form 呈现全部既有功能，更新检查直达关于页，不复制偏好状态
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
 import AppKit
@@ -109,7 +109,13 @@ final class SettingsAppStore: ObservableObject {
     @Published var rows: [AppRowModel]
 
     let system: SystemOptionsStore
-    let screenKey: ScreenKeySettingsStore
+    private var screenKeyStore: ScreenKeySettingsStore?
+    var screenKey: ScreenKeySettingsStore {
+        if let screenKeyStore { return screenKeyStore }
+        let store = ScreenKeySettingsStore()
+        screenKeyStore = store
+        return store
+    }
 
     weak var hostWindow: NSWindow? {
         didSet { system.hostWindow = hostWindow }
@@ -121,7 +127,6 @@ final class SettingsAppStore: ObservableObject {
         self.apps = apps
         self.rows = apps.map(AppRowModel.init(app:))
         self.system = SystemOptionsStore(parentPID: parentPID, requiresVerifiedParent: requiresVerifiedParent)
-        self.screenKey = ScreenKeySettingsStore()
     }
 
     func select(_ section: SettingsSection) {
@@ -133,9 +138,9 @@ final class SettingsAppStore: ObservableObject {
     }
 
     func refresh() {
-        _ = system.refresh(notifyKeyboard: false)
+        system.refresh(section: selection)
         if selection == .screenKey {
-            screenKey.refresh()
+            screenKeyStore?.refresh()
         }
     }
 
@@ -143,7 +148,7 @@ final class SettingsAppStore: ObservableObject {
         for app in apps where app.id != bundleID {
             app.shortcut.stop()
         }
-        screenKey.stopRecordingToggleShortcut()
+        screenKeyStore?.stopRecordingToggleShortcut()
     }
 
     func cancelUpdate() {

@@ -1,6 +1,6 @@
 /**
  * [INPUT]: SwiftUI/AppKit 原生组件、macOS 26 Liquid Glass API、SettingsSection 定义与辅助功能外观设置
- * [OUTPUT]: 五分区枚举（含彩色连续圆角图标与搜索关键词）、共享 Hyper/Meh 键帽录制控件、原生玻璃按钮/容器兼容封装与分组设置行辅助视图
+ * [OUTPUT]: 五分区枚举（含彩色连续圆角图标与显示桌面等搜索关键词）、共享 Hyper/Meh 键帽录制控件、原生玻璃按钮/容器兼容封装与分组设置行辅助视图
  * [POS]: 统一 FocusKey 设置窗口的 macOS 26 Tahoe 原生 Liquid Glass 视觉规范与复用控件
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
@@ -30,7 +30,7 @@ enum SettingsSection: String, CaseIterable, Identifiable, Hashable {
         switch self {
         case .general: return "管理开机启动与系统权限"
         case .launcher: return "为常用应用绑定全局快捷键，部分聊天应用支持自动聚焦输入框"
-        case .keyboard: return "配置 Caps Lock、右 Option 修饰键与 Vim 方向导航"
+        case .keyboard: return "配置 Caps Lock、右 Option 修饰键、Vim 导航与显示桌面"
         case .screenKey: return "在屏幕浮层短暂显示按下的组合键与点击，纯内存运行不记录输入"
         case .about: return "版本信息、项目说明与软件更新"
         }
@@ -63,7 +63,7 @@ enum SettingsSection: String, CaseIterable, Identifiable, Hashable {
         case .launcher:
             return ["快捷启动", "应用", "热键", "快捷键", "聚焦", "输入框", "添加应用", "ChatGPT", "豆包", "微信", "launcher", "shortcut", "focus"]
         case .keyboard:
-            return ["按键映射", "键盘增强", "改键", "Caps Lock", "Hyper", "Meh", "Esc", "Option", "Vim", "方向键", "修饰键", "keyboard", "navigation", "remap"]
+            return ["按键映射", "键盘增强", "改键", "Caps Lock", "Hyper", "Meh", "Esc", "Option", "Vim", "显示桌面", "隐藏应用", "单引号", "desktop", "方向键", "修饰键", "keyboard", "navigation", "remap"]
         case .screenKey:
             return ["按键显示", "屏幕", "浮层", "输入监控", "鼠标点击", "字体", "颜色", "停留", "淡出", "样式", "Default", "Minimal", "Svelte", "screen", "overlay"]
         case .about:

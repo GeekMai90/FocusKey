@@ -1,7 +1,7 @@
 /**
  * [INPUT]: 用户显式启用状态（CFPreferences 权威读写 + 父子 --screen-key-ipc 管道五帧 fail-closed 同步）、Input Monitoring 授权、只读 Core Graphics 事件、输入源变化通知与 ScreenKeyOverlay
- * [OUTPUT]: 按需安装 listen-only 事件 tap、每事件前权威校验本地通道故障/关闭门禁/跨进程状态/权限/安全输入、仅以键码集合追踪按压状态并把短暂组合键交给浮层
- * [POS]: 菜单栏进程唯一的按键观察入口，服务层不保留任何按键字符；在 reload() 通过门禁与权威 enabled 判定并读取当前权限与安全输入状态之后、安装 event tap 之前启动 0.25s best-effort idle polling（停用、进入门禁或休眠时零定时唤醒），仅授权且非安全输入时创建只读 tap，且仅在成功安装 tap 后展示开启提示；子进程关闭先写 FKD 请求再同步（无同步前 ACK，不保证父进程清浮层先于子进程同步完成），父进程收 FKD 后锁门禁、detach 运行时热键、停 tap 并清浮层；仅同步成功且权威 enabled=false 后发 FKC；在该关闭提交路径上，父进程同时满足 !channelFailed && !state.enabled 时解普通 disabledLatch 并调用 shortcut.refresh() 尝试按配置重注册热键（清空、存在 channelFailed 或权威状态未关闭时保持 detach）；菜单栏本地 toggle() 关闭起初保留配置与运行时热键，后续普通 reload()/refresh() 会先 detach 再尝试重注册，Carbon handler/热键注册失败时即使有配置且无门禁也可保持未注册，FKD 未确认或终止性 channelFailed 亦保持未注册（普通 FKR 同步失败不通知父进程也不注销热键）；publishStatus() 通过本地 NotificationCenter.default 发 statusChanged（进程内），跨进程变更由 DistributedNotificationCenter 发 changed；仅明确开启且同步+写管道成功发 FKE，普通 FKR 同步失败仅回滚该偏好并报 UI 错误且不解锁门禁，正常退出发 FKB 区分预期与意外空 EOF；写管道失败立即关闭 STDOUT_FILENO 制造意外 EOF 并向调用方/UI 返回失败；父进程关闭 read end 区分正常 FKB 排空关闭（不置故障门禁）、IPC 终止性故障先停 tap 清 HUD 置 channelFailed+disabledLatch 再关读端、以及 stop() 退出先停 tap 清浮层再关读端；异常通道实例终止失效，终止性 channelFailed 仅可由重启菜单栏进程、菜单栏本地显式 toggle() 开启且同步确认或新建健康管道的显式 FKE 且权威状态确认后恢复；事件路径逐事件校验安全状态
+ * [OUTPUT]: 开关状态提示独立于按键内容，过滤启动热键尾部事件；按需安装 listen-only 事件 tap、每事件前权威校验本地通道故障/关闭门禁/跨进程状态/权限/安全输入、仅以键码集合追踪按压状态并把短暂组合键交给浮层
+ * [POS]: 监听成功后才创建浮层，停止监听时清理并释放；菜单栏进程唯一的按键观察入口，服务层不保留任何按键字符；在 reload() 通过门禁与权威 enabled 判定并读取当前权限与安全输入状态之后、安装 event tap 之前启动 0.25s best-effort idle polling（停用、进入门禁或休眠时零定时唤醒），仅授权且非安全输入时创建只读 tap，且仅在成功安装 tap 后展示开启提示；子进程关闭先写 FKD 请求再同步（无同步前 ACK，不保证父进程清浮层先于子进程同步完成），父进程收 FKD 后锁门禁、detach 运行时热键、停 tap 并清浮层；仅同步成功且权威 enabled=false 后发 FKC；在该关闭提交路径上，父进程同时满足 !channelFailed && !state.enabled 时解普通 disabledLatch 并调用 shortcut.refresh() 尝试按配置重注册热键（清空、存在 channelFailed 或权威状态未关闭时保持 detach）；菜单栏本地 toggle() 关闭起初保留配置与运行时热键，后续普通 reload()/refresh() 会先 detach 再尝试重注册，Carbon handler/热键注册失败时即使有配置且无门禁也可保持未注册，FKD 未确认或终止性 channelFailed 亦保持未注册（普通 FKR 同步失败不通知父进程也不注销热键）；publishStatus() 通过本地 NotificationCenter.default 发 statusChanged（进程内），跨进程变更由 DistributedNotificationCenter 发 changed；仅明确开启且同步+写管道成功发 FKE，普通 FKR 同步失败仅回滚该偏好并报 UI 错误且不解锁门禁，正常退出发 FKB 区分预期与意外空 EOF；写管道失败立即关闭 STDOUT_FILENO 制造意外 EOF 并向调用方/UI 返回失败；父进程关闭 read end 区分正常 FKB 排空关闭（不置故障门禁）、IPC 终止性故障先停 tap 清 HUD 置 channelFailed+disabledLatch 再关读端、以及 stop() 退出先停 tap 清浮层再关读端；异常通道实例终止失效，终止性 channelFailed 仅可由重启菜单栏进程、菜单栏本地显式 toggle() 开启且同步确认或新建健康管道的显式 FKE 且权威状态确认后恢复；事件路径逐事件校验安全状态
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
 import AppKit
@@ -503,6 +503,36 @@ struct ScreenKeyAppearance {
     let fade: TimeInterval
 }
 
+// 开始监听时触发键已经按下。修饰键可能先松开，此时字母键仍可能产生重复帧。
+// 直到新的主动输入才结束过滤，不设置会吞掉正常快捷键的固定静默期。
+struct ScreenKeyOpeningGesture {
+    private var key: Int?
+    var pending: Bool { key != nil }
+
+    init(key: Int? = nil) { self.key = key }
+
+    mutating func suppress(_ type: CGEventType, keyCode: Int, flags: CGEventFlags, repeating: Bool) -> Bool {
+        guard let key else { return false }
+        if type == .keyDown && repeating && keyCode == key { return true }
+        if type == .keyUp { return true }
+        if type == .flagsChanged && !Self.isModifierActive(keyCode: keyCode, flags: flags) { return true }
+        self.key = nil
+        return false
+    }
+
+    static func isModifierActive(keyCode: Int, flags: CGEventFlags) -> Bool {
+        switch keyCode {
+        case 54, 55: return flags.contains(.maskCommand)
+        case 56, 60: return flags.contains(.maskShift)
+        case 58, 61: return flags.contains(.maskAlternate)
+        case 59, 62: return flags.contains(.maskControl)
+        case 57: return flags.contains(.maskAlphaShift)
+        case 63: return flags.contains(.maskSecondaryFn)
+        default: return false
+        }
+    }
+}
+
 final class ScreenKeyDisplay: NSObject {
     private var tap: CFMachPort?
     private var source: CFRunLoopSource?
@@ -510,7 +540,9 @@ final class ScreenKeyDisplay: NSObject {
     private var permissionTimer: Timer?
     private var previousPermission = ScreenKeyPermission.current
     private var shortcut = ScreenKeyToggleShortcut()
-    private let overlay = ScreenKeyOverlay()
+    private var overlay: ScreenKeyOverlay?
+    private let notice = ScreenKeyNotice()
+    private var openingGesture = ScreenKeyOpeningGesture()
     private let parentChannel = ScreenKeyParentChannel()
     private var heldKeyCodes = Set<Int>()
     private var chordDisplayed = false
@@ -533,7 +565,7 @@ final class ScreenKeyDisplay: NSObject {
         stopped = false
         disabledLatch = false
         channelFailed = false
-        shortcut.onToggle = { [weak self] in self?.toggle() }
+        shortcut.onToggle = { [weak self] in self?.toggle(fromShortcut: true) }
         ScreenKeyKeyLabels.startObservingKeyboardLayout()
         DistributedNotificationCenter.default().addObserver(self, selector: #selector(reload),
             name: ScreenKeyPreferences.changed, object: nil)
@@ -548,13 +580,14 @@ final class ScreenKeyDisplay: NSObject {
     }
 
     func stop() {
+        notice.dismiss()
         stopped = true
         stopPermissionTimer()
         DistributedNotificationCenter.default().removeObserver(self)
         NSWorkspace.shared.notificationCenter.removeObserver(self)
         shortcut.detach()
         removeTap()
-        overlay.clear()
+        releaseOverlay()
         clearTransientState()
         parentChannel.close()
     }
@@ -649,6 +682,12 @@ final class ScreenKeyDisplay: NSObject {
         return needsReload
     }
 
+    private func releaseOverlay() {
+        if overlay != nil { notice.dismiss() }
+        overlay?.clear()
+        overlay = nil
+    }
+
     private func forceTeardown(detachShortcut: Bool) {
         cachedEnabled = false
         previousPermission = ScreenKeyPermission.current
@@ -659,17 +698,19 @@ final class ScreenKeyDisplay: NSObject {
         }
         removeTap()
         clearTransientState()
-        overlay.clear()
+        releaseOverlay()
         publishStatus()
     }
 
     private func failClosedFromChannelError() {
+        notice.dismiss()
         channelFailed = true
         disabledLatch = true
         forceTeardown(detachShortcut: true)
     }
 
-    func toggle() {
+    func toggle(fromShortcut: Bool = false) {
+        notice.dismiss()
         let state = ScreenKeyPreferences.authoritativeState()
         guard state.hasToggleShortcut else {
             disabledLatch = true
@@ -683,12 +724,14 @@ final class ScreenKeyDisplay: NSObject {
         }
         let next = !(state.enabled && !disabledLatch && !channelFailed)
         if !next {
+            let anchor = overlay?.frame
             disabledLatch = true
             pendingEnabledNotice = false
             forceTeardown(detachShortcut: false)
             let committed = ScreenKeyPreferences.setEnabled(false)
             if committed && !ScreenKeyPreferences.authoritativeState().enabled && !channelFailed {
                 disabledLatch = false
+                notice.show(enabled: false, near: anchor)
             }
             return
         }
@@ -702,6 +745,9 @@ final class ScreenKeyDisplay: NSObject {
         channelFailed = false
         disabledLatch = false
         parentChannel.resetClosedFailureState()
+        if fromShortcut, let shortcut = ScreenKeyPreferences.toggleShortcut() {
+            openingGesture = ScreenKeyOpeningGesture(key: Int(shortcut.key))
+        }
         pendingEnabledNotice = true
         reload()
     }
@@ -732,28 +778,30 @@ final class ScreenKeyDisplay: NSObject {
         guard previousPermission == .granted, !previousSecureInput else {
             removeTap()
             clearTransientState()
-            overlay.clear()
+            releaseOverlay()
             publishStatus()
             return
         }
         guard installTap() else {
             clearTransientState()
-            overlay.clear()
+            releaseOverlay()
             publishStatus()
             return
         }
+        let overlay = self.overlay ?? ScreenKeyOverlay()
+        self.overlay = overlay
+        overlay.configure(cachedAppearance)
         if showEnabledNotice {
-            overlay.showEnabledNotice("按键屏幕显示开启", appearance: cachedAppearance)
-        } else {
-            overlay.configure(cachedAppearance)
+            notice.show(enabled: true, near: overlay.frame)
         }
         publishStatus()
     }
 
     @objc private func pauseForSleep() {
+        notice.dismiss()
         stopPermissionTimer()
         removeTap()
-        overlay.clear()
+        releaseOverlay()
         clearTransientState()
         publishStatus()
     }
@@ -838,7 +886,7 @@ final class ScreenKeyDisplay: NSObject {
             if tap != nil {
                 forceTeardown(detachShortcut: true)
             } else {
-                overlay.clear()
+                releaseOverlay()
                 clearTransientState()
             }
             return
@@ -857,7 +905,7 @@ final class ScreenKeyDisplay: NSObject {
                 }
             }
             removeTap()
-            overlay.clear()
+            releaseOverlay()
             clearTransientState()
             publishStatus()
             return
@@ -874,8 +922,13 @@ final class ScreenKeyDisplay: NSObject {
             if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
             return
         }
+        guard let overlay else { return }
         let keyCode = Int(event.getIntegerValueField(.keyboardEventKeycode))
         let flags = event.flags
+        if openingGesture.pending {
+            let repeating = type == .keyDown && event.getIntegerValueField(.keyboardEventAutorepeat) != 0
+            if openingGesture.suppress(type, keyCode: keyCode, flags: flags, repeating: repeating) { return }
+        }
         let mods = modifierLabels(flags)
         switch type {
         case .keyDown:
@@ -895,7 +948,7 @@ final class ScreenKeyDisplay: NSObject {
                           appearance: cachedAppearance)
         case .flagsChanged:
             guard let keyLabel = ScreenKeyKeyLabels.modifier(for: keyCode) else { break }
-            let active = isModifierActive(keyCode: keyCode, flags: flags)
+            let active = ScreenKeyOpeningGesture.isModifierActive(keyCode: keyCode, flags: flags)
             if active {
                 var preview = mods
                 if (keyCode == 57 || keyCode == 63) && !preview.contains(keyLabel) {
@@ -943,18 +996,6 @@ final class ScreenKeyDisplay: NSObject {
         return [keyLabel]
     }
 
-    private func isModifierActive(keyCode: Int, flags: CGEventFlags) -> Bool {
-        switch keyCode {
-        case 54, 55: return flags.contains(.maskCommand)
-        case 56, 60: return flags.contains(.maskShift)
-        case 58, 61: return flags.contains(.maskAlternate)
-        case 59, 62: return flags.contains(.maskControl)
-        case 57: return flags.contains(.maskAlphaShift)
-        case 63: return flags.contains(.maskSecondaryFn)
-        default: return false
-        }
-    }
-
     private func modifierLabels(_ flags: CGEventFlags) -> [String] {
         var values = [String]()
         if flags.contains(.maskControl) { values.append("⌃") }
@@ -965,6 +1006,7 @@ final class ScreenKeyDisplay: NSObject {
     }
 
     private func clearTransientState() {
+        openingGesture = ScreenKeyOpeningGesture()
         heldKeyCodes.removeAll(keepingCapacity: false)
         chordDisplayed = false
         pendingEnabledNotice = false
