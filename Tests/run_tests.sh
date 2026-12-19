@@ -1,6 +1,6 @@
 #!/bin/bash
-# [INPUT]: Sources/*.swift 与 Tests/UpdaterTests.swift
-# [OUTPUT]: 在临时目录运行全量更新器回归测试、原生与通用隔离构建，以及真实编译产物的 --update-helper 边界隔离实测
+# [INPUT]: Sources/*.swift 与 Tests 下的桌面切换和更新器测试
+# [OUTPUT]: 在临时目录运行桌面切换与全量更新器回归测试、原生与通用隔离构建，以及真实编译产物的 --update-helper 边界隔离实测
 # [POS]: 独立验证脚本，不修改当前工作区 build/、已安装 /Applications/FocusKey.app、运行实例、用户偏好或 ~/Downloads
 # [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 set -eu
@@ -8,6 +8,11 @@ set -eu
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/focuskey-verify.XXXXXX")"
 trap 'rm -rf "$TMP_DIR"' EXIT
+
+xcrun swiftc -swift-version 5 -parse-as-library -target "$(uname -m)-apple-macosx26.0" \
+    "$REPO_ROOT/Sources/DesktopToggle.swift" "$REPO_ROOT/Tests/DesktopToggleTests.swift" \
+    -o "$TMP_DIR/DesktopToggleTests"
+"$TMP_DIR/DesktopToggleTests"
 
 echo "==> 1. Compiling and running Updater regression tests in $TMP_DIR"
 xcrun swiftc -swift-version 5 \

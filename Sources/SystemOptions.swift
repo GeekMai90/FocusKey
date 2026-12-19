@@ -1,6 +1,6 @@
 /**
  * [INPUT]: 辅助功能信任状态、Input Monitoring 状态、SMAppService 登录项、GitHub 版本更新与发布者信任状态、键盘偏好与菜单栏进程反馈
- * [OUTPUT]: SystemOptionsStore 共享状态桥接与通用页（启动与权限）/按键映射页原生 Grouped Form 视图，异常或降级时提供安全手动入口
+ * [OUTPUT]: SystemOptionsStore 共享状态桥接与通用页（启动与权限）/按键映射页（含桌面切换）原生 Grouped Form 视图，异常或降级时提供安全手动入口
  * [POS]: 单一事实来源读取并回写系统权限、开机启动、软件更新（由关于页展示）与按键映射偏好，不复制偏好状态
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
@@ -32,6 +32,7 @@ final class SystemOptionsStore: ObservableObject {
     @Published var escapeEnabled = false
     @Published var mehEnabled = false
     @Published var navigationEnabled = false
+    @Published var desktopEnabled = false
     @Published var keyboardError = ""
 
     weak var hostWindow: NSWindow?
@@ -90,6 +91,7 @@ final class SystemOptionsStore: ObservableObject {
         escapeEnabled = hyperEnabled && KeyFeature.escape.enabled
         mehEnabled = KeyFeature.meh.enabled
         navigationEnabled = KeyFeature.navigation.enabled
+        desktopEnabled = KeyFeature.desktop.enabled
 
         if notify || !keyboardInitialized || !keyboardError.isEmpty {
             DistributedNotificationCenter.default().postNotificationName(KeyFeature.changed, object: nil,
@@ -642,6 +644,14 @@ struct KeyboardSettingsPage: View {
                     SettingsRowLabel(
                         title: "Vim 方向键",
                         subtitle: "Hyper + H J K L 对应 ← ↓ ↑ →，Hyper + 分号对应 ⌘→"
+                    )
+                }
+                .toggleStyle(.switch)
+
+                Toggle(isOn: binding(for: .desktop, get: { store.desktopEnabled })) {
+                    SettingsRowLabel(
+                        title: "显示桌面",
+                        subtitle: "Hyper + '（单引号）隐藏所有应用，再按一次恢复"
                     )
                 }
                 .toggleStyle(.switch)
