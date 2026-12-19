@@ -1,7 +1,7 @@
 /**
  * [INPUT]: Sources/Updater.swift 与临时目录内构建的模拟二进制、DMG 与 URLProtocol 响应
  * [OUTPUT]: 覆盖 8 项安全、回滚、helper 边界、Mach-O 部署目标与生产路径回归场景的自动化断言结果
- * [POS]: 定时器测试以串行队列同步计数并等待回调；在隔离临时目录与独立 UserDefaults suite 中运行，不触碰已安装应用与用户目录
+ * [POS]: 定时器测试以注入时钟与真实回调核对重调度；在隔离临时目录与独立 UserDefaults suite 中运行，不触碰已安装应用与用户目录
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
 import CryptoKit
@@ -1080,41 +1080,51 @@ struct UpdaterTestRunner {
         expect(abs(delay - 300) < 0.01, "Remaining delay at 23h55m must be 300s")
 
         let queue = DispatchQueue(label: "com.geekmai.focuskey.test.sched")
-        // 与调度器共享串行队列，避免跨线程直接读写计数。记录真实间隔以检测提前触发。
-        let now = { ProcessInfo.processInfo.systemUptime }
-        var lastCheck = now() - 0.15
-        var elapsed: [TimeInterval] = []
+        // 真实 DispatchSource 驱动，用注入时钟分阶段推进，避免 CI 挂起时跨过多个测试窗口。
+        var clock = last + 0.15
+        var lastCheck = last
+        var reads = 0, calls = 0
         let scheduler = UpdateScheduler(
             queue: queue, checkInterval: 0.30, initialDelay: 0.05, retryInterval: 0.10, maxLeeway: 0,
-            now: now,
-            readLastCheck: { lastCheck },
+            now: { clock },
+            readLastCheck: { reads += 1; return lastCheck },
             performCheck: {
                 queue.sync {
-                    let fired = now()
-                    elapsed.append(fired - lastCheck)
-                    lastCheck = fired
+                    calls += 1
+                    lastCheck = clock
                 }
                 return true
             }
         )
+        func waitFor(_ condition: () -> Bool) async -> Bool {
+            let deadline = DispatchTime.now() + 5
+            while !queue.sync(execute: condition) {
+                if DispatchTime.now() >= deadline { return false }
+                try? await Task.sleep(nanoseconds: 10_000_000)
+            }
+            return true
+        }
         scheduler.start()
-        try? await Task.sleep(nanoseconds: 50_000_000)
-        let before = queue.sync { () -> Int in
-            lastCheck = now()
-            scheduler.reschedule()
-            return elapsed.count
-        }
-        expect(before == 0, "Should not fire before interval elapsed")
+        let started = await waitFor { reads >= 2 }
+        expect(started && queue.sync { calls == 0 }, "Should not fire before interval elapsed")
 
-        let deadline = now() + 5
-        while queue.sync(execute: { elapsed.isEmpty }) && now() < deadline {
-            try? await Task.sleep(nanoseconds: 10_000_000)
+        queue.sync {
+            clock += 0.05
+            lastCheck = clock
+            scheduler.reschedule()
         }
+        // 推进到旧计时器已到期、新间隔尚未到期，等待调度器真实回调重查。
+        let checkpoint = queue.sync { () -> Int in
+            clock += 0.16
+            return reads
+        }
+        let checked = await waitFor { reads > checkpoint }
+        expect(checked && queue.sync { calls == 0 }, "Rescheduled timer waits for new interval after manual check")
+
+        queue.sync { clock = lastCheck + 0.30 }
+        let fired = await waitFor { calls > 0 }
         scheduler.stop()
-        let intervals = queue.sync { elapsed }
-        // 与生产调度器相同，允许 1% 的计时误差。
-        expect(intervals.allSatisfy { $0 >= 0.297 }, "Rescheduled timer waits for new interval after manual check")
-        expect(intervals.count == 1, "One-shot scheduler fires once after rescheduled interval")
+        expect(fired && queue.sync { calls == 1 }, "One-shot scheduler fires once after rescheduled interval")
     }
 
     // --- 问题 8：进程身份核实、PID 复用防护、helper 计划/路径/清理边界与暂存包复核 ---
