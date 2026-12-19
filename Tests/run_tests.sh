@@ -1,6 +1,6 @@
 #!/bin/bash
-# [INPUT]: Sources/*.swift 与 Tests 下的显示桌面和更新器测试
-# [OUTPUT]: 在临时目录运行显示桌面与全量更新器回归测试、原生与通用隔离构建，以及真实编译产物的 --update-helper 边界隔离实测
+# [INPUT]: Sources/*.swift 与 Tests 下的按键显示、显示桌面和更新器测试
+# [OUTPUT]: 在临时目录运行按键显示、显示桌面与全量更新器回归测试、原生与通用隔离构建，以及真实编译产物的 --update-helper 边界隔离实测
 # [POS]: 独立验证脚本，不修改当前工作区 build/、已安装 /Applications/FocusKey.app、运行实例、用户偏好或 ~/Downloads
 # [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 set -eu
@@ -13,6 +13,11 @@ xcrun swiftc -swift-version 5 -parse-as-library -target "$(uname -m)-apple-macos
     "$REPO_ROOT/Sources/ShowDesktop.swift" "$REPO_ROOT/Tests/ShowDesktopTests.swift" \
     -o "$TMP_DIR/ShowDesktopTests"
 "$TMP_DIR/ShowDesktopTests"
+
+xcrun swiftc -swift-version 5 -parse-as-library -target "$(uname -m)-apple-macosx26.0" \
+    "$REPO_ROOT/Sources/ScreenKeyDisplay.swift" "$REPO_ROOT/Sources/ScreenKeyOverlay.swift" \
+    "$REPO_ROOT/Tests/ScreenKeyGestureTests.swift" -o "$TMP_DIR/ScreenKeyGestureTests"
+"$TMP_DIR/ScreenKeyGestureTests"
 
 echo "==> 1. Compiling and running Updater regression tests in $TMP_DIR"
 xcrun swiftc -swift-version 5 \

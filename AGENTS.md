@@ -2,9 +2,9 @@
 Swift 5 语言模式 + SwiftUI/AppKit 原生设置窗口与浮层 + ServiceManagement + Carbon HotKey/键盘布局 + Core Graphics 事件过滤 + IOKit Input Monitoring + hidutil + macOS Accessibility + CryptoKit + Security，最低 macOS 26（Tahoe 原生 Liquid Glass 侧边栏、浮动工具栏与浮层）。
 <directory>
 .github/ - GitHub Actions 最小权限验证、无密演练与稳定标签自动发布流水线，详见 .github/AGENTS.md
-Sources/ - 菜单栏与可选按键映射（含显示桌面）、用户授权并成功监听后按需创建的屏幕按键浮层、GitHub 更新检查与安全自更新、按需启动的现代侧边栏五分区设置窗口（通用/快捷启动/按键映射/按键显示/关于）、快捷键与输入框识别，详见 Sources/AGENTS.md
+Sources/ - 菜单栏与可选按键映射（含显示桌面）、用户授权并成功监听后按需创建的屏幕按键浮层及独立开关提示、GitHub 更新检查与安全自更新、按需启动的现代侧边栏五分区设置窗口（通用/快捷启动/按键映射/按键显示/关于）、快捷键与输入框识别，详见 Sources/AGENTS.md
 Tools/ - 通用发布打包、Ed25519 清单签名/验签/干跑工具与一次性 GitHub 受保护环境配置脚本，不参与主应用编译，详见 Tools/AGENTS.md
-Tests/ - 隔离运行的显示桌面与更新器回归测试套件与执行脚本，不触碰已安装应用、运行实例与用户下载目录，详见 Tests/AGENTS.md
+Tests/ - 隔离运行的按键显示、显示桌面与更新器回归测试套件与执行脚本，不触碰已安装应用、运行实例与用户下载目录，详见 Tests/AGENTS.md
 docs/ - 中文自动发布、签名策略说明与版本发布说明，详见 docs/AGENTS.md
 build/ - 本地生成的应用包、安装包与可选的 sign-id 签名身份，不提交
 </directory>
