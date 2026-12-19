@@ -4,11 +4,11 @@
 
 一款轻量的 macOS 菜单栏快捷启动器。按一下快捷键启动或呼出应用，再按即可隐藏。部分聊天应用还可以自动聚焦当前对话的输入框。
 
-**[下载 FocusKey 1.0.0（DMG）](https://github.com/GeekMai90/FocusKey/releases/download/v1.0.0/FocusKey-1.0.0-universal.dmg)** · [全部版本](https://github.com/GeekMai90/FocusKey/releases)
+**[下载 FocusKey 1.1.0（DMG）](https://github.com/GeekMai90/FocusKey/releases/download/v1.1.0/FocusKey-1.1.0-universal.dmg)** · [全部版本](https://github.com/GeekMai90/FocusKey/releases)
 
 适用于 macOS 26（Tahoe）及以上，支持 Apple 芯片和 Intel，采用原生 Liquid Glass 侧边栏、浮动工具栏与按键浮层。打开 DMG，将 FocusKey 拖入 Applications 文件夹，再从「应用程序」启动。已安装 0.8.0 及以上版本（且运行于 macOS 26 及以上）可在菜单栏右键「检查更新」或设置窗口「关于」页直接检查更新，由内嵌 Ed25519 正式公钥验证发布签名清单并支持原子替换与失败自动回滚；从 v0.7.0 升级请先退出旧版后手动替换。
 
-自 0.8.1 起（包含 1.0.0），正式发布包使用固定 20 年有效期自签名代码签名证书（未经 Apple 公证），并附带 Ed25519 发布签名清单。首次通过浏览器手动下载打开仍可能被 macOS 拦截，请先核实下载来源并参阅 [Apple 的安全打开说明](https://support.apple.com/zh-cn/102445) 放行一次。从 0.8.0 或更早版本升级到 0.8.1 及以上版本时，请在「系统设置 → 隐私与安全性 → 辅助功能」中最后一次重新勾选 FocusKey；自 0.8.1 起后续同证书应用内自动更新将保留辅助功能权限且不再触发 Gatekeeper。自动发布与签名说明详见 [docs/RELEASE.md](docs/RELEASE.md)。
+自 0.8.1 起（包含 1.1.0），正式发布包使用固定 20 年有效期自签名代码签名证书（未经 Apple 公证），并附带 Ed25519 发布签名清单。首次通过浏览器手动下载打开仍可能被 macOS 拦截，请先核实下载来源并参阅 [Apple 的安全打开说明](https://support.apple.com/zh-cn/102445) 放行一次。从 0.8.0 或更早版本升级到 0.8.1 及以上版本时，请在「系统设置 → 隐私与安全性 → 辅助功能」中最后一次重新勾选 FocusKey；自 0.8.1 起后续同证书应用内自动更新将保留辅助功能权限且不再触发 Gatekeeper。自动发布与签名说明详见 [docs/RELEASE.md](docs/RELEASE.md)。
 
 ## 自动聚焦输入框
 
