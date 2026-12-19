@@ -1,6 +1,6 @@
 /**
  * [INPUT]: 五项可选按键映射、系统 HID 映射和键盘事件
- * [OUTPUT]: 默认屏蔽三组诊断快捷键，按需处理 Hyper、Meh、单击 Esc、导航与桌面切换
+ * [OUTPUT]: 默认屏蔽三组诊断快捷键，按需处理 Hyper、Meh、单击 Esc、导航与显示桌面
  * [POS]: 菜单栏进程在主线程即时清理停用的按键状态，串行队列按请求顺序安装或撤回映射，不读取字符或保存按键历史
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
@@ -38,7 +38,7 @@ final class KeyboardEngine: NSObject {
     private var alone = false
     private var optionDown = false
     private enum Route { case block, arrow(Int, Bool), modified(CGEventFlags) }
-    private var desktop = DesktopToggle<NSRunningApplication>()
+    private var desktop = ShowDesktop<NSRunningApplication>()
     private var routes = [Int: Route]()
     private let meh: CGEventFlags = [.maskControl, .maskAlternate, .maskShift]
     private let hyper: CGEventFlags = [.maskControl, .maskAlternate, .maskShift, .maskCommand]
@@ -254,7 +254,7 @@ final class KeyboardEngine: NSObject {
                 if event.getIntegerValueField(.keyboardEventAutorepeat) == 0 {
                     DispatchQueue.main.async { [weak self] in
                         guard let self, self.features.contains(.desktop) else { return }
-                        self.desktop.toggle()
+                        self.desktop.perform()
                     }
                 }
             } else if full && features.contains(.navigation), let arrow = Self.arrowKey(for: key) {
