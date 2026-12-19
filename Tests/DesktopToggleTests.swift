@@ -1,6 +1,6 @@
 /**
  * [INPUT]: DesktopToggle 与模拟应用实例
- * [OUTPUT]: 校验多应用补隐藏、快速切换、前台恢复、退出和重复切换
+ * [OUTPUT]: 校验多应用补隐藏和补恢复、快速切换、前台恢复、退出和重复切换
  * [POS]: 隔离测试，不操作真实应用
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
@@ -13,6 +13,12 @@ private final class App: DesktopApplication {
     var canHide = true
     var activations = 0
     var restores = 0
+    var ignoresRestore = false
+    var retries = 0
+    func retryRestore() {
+        retries += 1
+        isHidden = false
+    }
     func hide() -> Bool {
         precondition(!isHidden && !isTerminated)
         isHidden = canHide
@@ -22,7 +28,7 @@ private final class App: DesktopApplication {
     func unhide() -> Bool {
         precondition(!isTerminated)
         restores += 1
-        isHidden = false
+        if !ignoresRestore { isHidden = false }
         return true
     }
     func activate(options: NSApplication.ActivationOptions) -> Bool {
@@ -41,7 +47,7 @@ enum DesktopToggleTests {
         refused.canHide = false
         desktop.toggle(apps: [front, other, quit, hidden, refused], front: front, visibleApps: { [] })
         precondition(front.isHidden && other.isHidden && quit.isHidden && !refused.isHidden)
-        desktop.confirmHidden()
+        desktop.confirmHidden(visible: [refused])
         quit.isTerminated = true
         refused.isHidden = true
         let newApp = App()
@@ -67,6 +73,34 @@ enum DesktopToggleTests {
         desktop.toggle(apps: [], front: nil, visibleApps: windows)
         RunLoop.main.run(until: Date().addingTimeInterval(0.5))
         precondition(!back.isHidden && !active.isHidden)
+        // 三个应用中，后排应用的隐藏标记滞后，中间应用拒绝首次恢复。
+        let group = [back, middle, active]
+        let shown = { group.filter { !$0.isHidden && $0 != back } }
+        desktop.toggle(apps: group, front: active, visibleApps: shown)
+        back.isHidden = false
+        desktop.confirmHidden(visible: shown())
+        middle.ignoresRestore = true
+        let count = back.restores
+        desktop.toggle(apps: [], front: nil, visibleApps: shown)
+        precondition(back.restores == count + 1 && middle.isHidden)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.65))
+        precondition(!middle.isHidden && middle.retries == 1 && middle.activations == 0)
+        precondition(back.retries == 1 && back.activations == 1 && active.retries == 0)
+        // 恢复后立刻重新隐藏，旧的恢复回调不应把窗口拉回来。
+        middle.ignoresRestore = false
+        desktop.toggle(apps: group, front: active, visibleApps: shown)
+        desktop.toggle(apps: [], front: nil, visibleApps: shown)
+        desktop.toggle(apps: group, front: active, visibleApps: shown)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.65))
+        precondition(group.allSatisfy { $0.isHidden } && back.retries == 1)
+        // 首次检查时已出现、动画结束后才消失的窗口也应参与第二轮检查。
+        var late = false
+        let before = middle.activations
+        desktop.toggle(apps: [], front: nil, visibleApps: { late ? [active, back] : group })
+        RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+        late = true
+        RunLoop.main.run(until: Date().addingTimeInterval(0.5))
+        precondition(middle.activations == before + 1)
         print("DesktopToggle tests passed")
     }
 }

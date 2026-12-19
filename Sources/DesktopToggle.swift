@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Hyper + 单引号触发时的前台应用和各屏幕普通窗口的所属进程
- * [OUTPUT]: 隐藏当前桌面的应用并复查遗漏，再次触发恢复本轮应用和原前台
+ * [OUTPUT]: 隐藏当前桌面的应用并复查遗漏，再次触发按实际窗口复查恢复结果并回到原前台
  * [POS]: 菜单栏进程仅在内存保留一轮应用实例，不读取窗口标题或内容
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
@@ -11,17 +11,26 @@ protocol DesktopApplication: AnyObject, Equatable {
     var isHidden: Bool { get }
     func hide() -> Bool
     func retryHide()
+    func retryRestore()
     func unhide() -> Bool
     func activate(options: NSApplication.ActivationOptions) -> Bool
 }
 
 extension NSRunningApplication: DesktopApplication {
     func retryHide() {
+        if !setHidden(true) { _ = hide() }
+    }
+
+    func retryRestore() {
+        _ = setHidden(false)
+        _ = unhide()
+    }
+
+    private func setHidden(_ hidden: Bool) -> Bool {
         let element = AXUIElementCreateApplication(processIdentifier)
         AXUIElementSetMessagingTimeout(element, 0.1)
-        if AXUIElementSetAttributeValue(element, kAXHiddenAttribute as CFString, kCFBooleanTrue) != .success {
-            _ = hide()
-        }
+        return AXUIElementSetAttributeValue(element, kAXHiddenAttribute as CFString,
+                                            hidden ? kCFBooleanTrue : kCFBooleanFalse) == .success
     }
 }
 
@@ -30,23 +39,20 @@ final class DesktopToggle<App: DesktopApplication> {
     private var previous: App?
     private var cycle = 0
 
-    func confirmHidden() {
-        hidden.removeAll { $0.isTerminated || !$0.isHidden }
+    func confirmHidden(visible: [App]) {
+        // 应用报告未隐藏时，原窗口也可能已经离开屏幕，仍需保留恢复目标。
+        hidden.removeAll { $0.isTerminated || (!$0.isHidden && visible.contains($0)) }
         if let previous, !hidden.contains(previous) { self.previous = nil }
     }
 
     func toggle(apps: [App], front: App?, visibleApps: @escaping () -> [App]) {
         cycle &+= 1
         if !hidden.isEmpty {
-            // 快速连按时隐藏状态可能尚未回写，仍按请求顺序发送恢复。
-            for app in hidden where !app.isTerminated {
-                _ = app.unhide()
-            }
-            if let previous, !previous.isTerminated {
-                _ = previous.activate(options: [])
-            }
+            let targets = hidden
+            let front = previous
             hidden.removeAll()
             previous = nil
+            restore(targets, front: front, visibleApps: visibleApps)
             return
         }
 
@@ -72,7 +78,41 @@ final class DesktopToggle<App: DesktopApplication> {
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self, cycle] in
             guard let self, self.cycle == cycle else { return }
-            self.confirmHidden()
+            self.confirmHidden(visible: visibleApps())
+        }
+    }
+
+    private func restore(_ targets: [App], front: App?, visibleApps: @escaping () -> [App]) {
+        // 快速连按时隐藏状态可能尚未回写，仍按请求顺序发送恢复。
+        for app in targets where !app.isTerminated { _ = app.unhide() }
+        if let front, !front.isTerminated { _ = front.activate(options: []) }
+
+        // 有的应用会在解除隐藏动画结束后再次撤下窗口，两轮均检查完整名单。
+        for (delay, activate) in [(0.18, false), (0.55, true)] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self, cycle] in
+                guard let self, self.cycle == cycle else { return }
+                let shown = visibleApps()
+                let missing = targets.filter { !$0.isTerminated && !shown.contains($0) }
+                guard !missing.isEmpty else { return }
+                if !activate {
+                    for app in missing { app.retryRestore() }
+                } else {
+                    self.activateMissing(missing.filter { $0 != front }, front: front)
+                }
+            }
+        }
+    }
+
+    // 连续同步激活会被系统合并，给每个应用一次处理激活事件的机会。
+    private func activateMissing(_ apps: [App], front: App?) {
+        guard let app = apps.first else {
+            if let front, !front.isTerminated { _ = front.activate(options: []) }
+            return
+        }
+        if !app.isTerminated { _ = app.activate(options: []) }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self, cycle] in
+            guard let self, self.cycle == cycle else { return }
+            self.activateMissing(Array(apps.dropFirst()), front: front)
         }
     }
 }
