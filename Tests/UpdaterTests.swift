@@ -1,7 +1,7 @@
 /**
  * [INPUT]: Sources/Updater.swift 与临时目录内构建的模拟二进制、DMG 与 URLProtocol 响应
  * [OUTPUT]: 覆盖 8 项安全、回滚、helper 边界、Mach-O 部署目标与生产路径回归场景的自动化断言结果
- * [POS]: 独立测试入口，在隔离临时目录与独立 UserDefaults suite 中运行，不触碰已安装应用与用户目录
+ * [POS]: 定时器测试以串行队列同步计数并等待回调；在隔离临时目录与独立 UserDefaults suite 中运行，不触碰已安装应用与用户目录
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
 import CryptoKit
@@ -1080,31 +1080,41 @@ struct UpdaterTestRunner {
         expect(abs(delay - 300) < 0.01, "Remaining delay at 23h55m must be 300s")
 
         let queue = DispatchQueue(label: "com.geekmai.focuskey.test.sched")
-        var lastCheck = Date().timeIntervalSince1970 - 0.15
-        var checkCalls = 0
-
+        // 与调度器共享串行队列，避免跨线程直接读写计数。记录真实间隔以检测提前触发。
+        let now = { ProcessInfo.processInfo.systemUptime }
+        var lastCheck = now() - 0.15
+        var elapsed: [TimeInterval] = []
         let scheduler = UpdateScheduler(
             queue: queue, checkInterval: 0.30, initialDelay: 0.05, retryInterval: 0.10, maxLeeway: 0,
-            now: { Date().timeIntervalSince1970 },
+            now: now,
             readLastCheck: { lastCheck },
             performCheck: {
-                checkCalls += 1
-                lastCheck = Date().timeIntervalSince1970
+                queue.sync {
+                    let fired = now()
+                    elapsed.append(fired - lastCheck)
+                    lastCheck = fired
+                }
                 return true
             }
         )
         scheduler.start()
         try? await Task.sleep(nanoseconds: 50_000_000)
-        expect(checkCalls == 0, "Should not fire before interval elapsed")
+        let before = queue.sync { () -> Int in
+            lastCheck = now()
+            scheduler.reschedule()
+            return elapsed.count
+        }
+        expect(before == 0, "Should not fire before interval elapsed")
 
-        lastCheck = Date().timeIntervalSince1970
-        scheduler.reschedule()
-        try? await Task.sleep(nanoseconds: 160_000_000)
-        expect(checkCalls == 0, "Rescheduled timer waits for new interval after manual check")
-
-        try? await Task.sleep(nanoseconds: 250_000_000)
+        let deadline = now() + 5
+        while queue.sync(execute: { elapsed.isEmpty }) && now() < deadline {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
         scheduler.stop()
-        expect(checkCalls == 1, "One-shot scheduler fires once after rescheduled interval")
+        let intervals = queue.sync { elapsed }
+        // 与生产调度器相同，允许 1% 的计时误差。
+        expect(intervals.allSatisfy { $0 >= 0.297 }, "Rescheduled timer waits for new interval after manual check")
+        expect(intervals.count == 1, "One-shot scheduler fires once after rescheduled interval")
     }
 
     // --- 问题 8：进程身份核实、PID 复用防护、helper 计划/路径/清理边界与暂存包复核 ---
