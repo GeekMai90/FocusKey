@@ -1,7 +1,7 @@
 /**
  * [INPUT]: 五项可选按键映射、系统 HID 映射和键盘事件
  * [OUTPUT]: 默认屏蔽三组诊断快捷键，按需处理 Hyper、Meh、单击 Esc、导航与显示桌面
- * [POS]: 菜单栏进程在主线程即时清理停用的按键状态，串行队列按请求顺序安装或撤回映射，不读取字符或保存按键历史
+ * [POS]: 菜单栏进程在主线程即时清理停用的按键状态，普通偏好变更复用稳定的 Hyper 映射，串行队列按请求顺序安装或撤回映射，不读取字符或保存按键历史
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
 import AppKit
@@ -11,6 +11,7 @@ import OSLog
 enum KeyFeature: String, CaseIterable {
     case hyper, escape, meh, navigation, desktop
     var enabled: Bool { UserDefaults.standard.bool(forKey: "keyboard." + rawValue) }
+    static let preferencesOnly = "preferencesOnly"
     static let changed = Notification.Name("com.geekmai.focuskey.keyboard.changed")
     static let status = Notification.Name("com.geekmai.focuskey.keyboard.status")
 }
@@ -84,8 +85,10 @@ final class KeyboardEngine: NSObject {
         capsQueue.sync { CapsMapping.restore() }
     }
 
-    @objc private func reloadFromNotification() {
-        reload(forceMapping: true)
+    @objc private func reloadFromNotification(_ note: Notification) {
+        // 唤醒、旧版通知、权限变化和手动重试始终重新核对 HID。
+        let preferencesOnly = note.name == KeyFeature.changed && note.object as? String == KeyFeature.preferencesOnly
+        reload(forceMapping: !preferencesOnly)
     }
 
     func reload(forceMapping: Bool = true) {

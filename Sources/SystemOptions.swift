@@ -1,7 +1,7 @@
 /**
  * [INPUT]: 辅助功能信任状态、Input Monitoring 状态、SMAppService 登录项、GitHub 版本更新与发布者信任状态、键盘偏好与菜单栏进程反馈
  * [OUTPUT]: SystemOptionsStore 共享状态桥接与通用页（启动与权限）/按键映射页（含显示桌面）原生 Grouped Form 视图，异常或降级时提供安全手动入口
- * [POS]: 单一事实来源读取并回写系统权限、开机启动、软件更新（由关于页展示）与按键映射偏好，不复制偏好状态
+ * [POS]: 按当前分区刷新并回写系统权限、开机启动、软件更新（由关于页展示）与按键映射偏好，不复制偏好状态
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
 import AppKit
@@ -60,7 +60,6 @@ final class SystemOptionsStore: ObservableObject {
             name: ScreenKeyPreferences.statusChanged, object: nil)
         center.addObserver(self, selector: #selector(receiveKeyboardStatus(_:)),
             name: KeyFeature.status, object: nil)
-        refresh(notifyKeyboard: false)
     }
 
     deinit {
@@ -68,22 +67,27 @@ final class SystemOptionsStore: ObservableObject {
         cancelUpdate()
     }
 
-    @discardableResult
-    func refresh(notifyKeyboard: Bool = false) -> Bool {
+    func refresh(section: SettingsSection) {
         let trusted = AXIsProcessTrusted()
         let changed = lastTrusted != nil && lastTrusted != trusted
         lastTrusted = trusted
-        accessibilityTrusted = trusted
-        accessibilityRequested = UserDefaults.standard.bool(forKey: requestKey)
-
-        let state = SMAppService.mainApp.status
-        loginEnabled = state == .enabled
-        loginRequiresApproval = state == .requiresApproval
-
-        syncInputMonitoring()
-        syncCachedUpdate()
-        refreshKeyboard(notify: notifyKeyboard || changed)
-        return changed
+        // 即使从系统设置返回其他页面，也不能错过辅助功能授权变化。
+        if changed { requestKeyboardRefresh(forceMapping: true) }
+        switch section {
+        case .general:
+            accessibilityTrusted = trusted
+            accessibilityRequested = UserDefaults.standard.bool(forKey: requestKey)
+            let state = SMAppService.mainApp.status
+            loginEnabled = state == .enabled
+            loginRequiresApproval = state == .requiresApproval
+            syncInputMonitoring()
+        case .about:
+            syncCachedUpdate()
+        case .keyboard:
+            refreshKeyboard()
+        case .launcher, .screenKey:
+            break
+        }
     }
 
     func refreshKeyboard(notify: Bool = false) {
@@ -94,9 +98,14 @@ final class SystemOptionsStore: ObservableObject {
         desktopEnabled = KeyFeature.desktop.enabled
 
         if notify || !keyboardInitialized || !keyboardError.isEmpty {
-            DistributedNotificationCenter.default().postNotificationName(KeyFeature.changed, object: nil,
-                userInfo: nil, deliverImmediately: true)
+            requestKeyboardRefresh(forceMapping: !keyboardInitialized || !keyboardError.isEmpty)
         }
+    }
+
+    private func requestKeyboardRefresh(forceMapping: Bool) {
+        keyboardInitialized = true
+        DistributedNotificationCenter.default().postNotificationName(KeyFeature.changed,
+            object: forceMapping ? nil : KeyFeature.preferencesOnly, userInfo: nil, deliverImmediately: true)
     }
 
     func setKeyFeature(_ feature: KeyFeature, enabled: Bool) {
@@ -105,7 +114,7 @@ final class SystemOptionsStore: ObservableObject {
     }
 
     func retryKeyboardRefresh() {
-        refreshKeyboard(notify: true)
+        requestKeyboardRefresh(forceMapping: true)
     }
 
     @objc private func receiveKeyboardStatus(_ note: Notification) {
@@ -134,7 +143,7 @@ final class SystemOptionsStore: ObservableObject {
     // MARK: - Login & Permissions
 
     func setLoginEnabled(_ enabled: Bool) {
-        defer { _ = refresh(notifyKeyboard: false) }
+        defer { refresh(section: .general) }
         let service = SMAppService.mainApp
         do {
             if enabled {
@@ -168,7 +177,7 @@ final class SystemOptionsStore: ObservableObject {
         } else if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
             NSWorkspace.shared.open(url)
         }
-        _ = refresh(notifyKeyboard: false)
+        refresh(section: .general)
     }
 
     func requestInputMonitoring() {
